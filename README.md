@@ -163,6 +163,39 @@ const data = await ctx.waitFor('user-action');
 // or a cross-process signal store.
 ```
 
+`waitFor` **completes the step** with the payload — the handler never runs past
+it, and the payload becomes the step's output. To await a signal **mid-step and
+keep going** (inside `ctx.loop`, or before more work in the same step), use
+`ctx.receive`:
+
+```typescript
+agent: async (ctx) =>
+  ctx.loop({ messages: [seed] }, async (state, i) => {
+    const reply = await ctx.dedupe(`llm:${i}`, () => llm.chat(state.messages));
+    const decision = await ctx.receive<{ approve: boolean }>(`approval:${i}`);
+    return { state: { messages: [...state.messages, reply] }, done: decision.approve };
+  }),
+// later, from anywhere: await workflow.signal(runId, 'approval:0', { approve: false });
+```
+
+| | `ctx.waitFor(name)` | `ctx.receive(name)` |
+|---|---|---|
+| On delivery | step **done**, output = payload | the **same step continues**, `receive` returns the payload |
+| Inside `ctx.loop` | ends the loop's step | works — completed iterations never re-run |
+| Signal already queued | consumed on the next `waitFor` | returned immediately, no suspension |
+
+How `receive` stays durable: a queued signal is consumed by one owned, atomic
+write that pulls it from the inbox **and** caches it on the step, so a crash or
+retry afterwards gets the cached payload without waiting again. With nothing
+queued the step suspends; delivery (`signal()`, a bus event, the scheduler's
+signal sweep, `resume(runId, payload)`) re-runs the step with its checkpoint
+and dedupe cache intact, and `receive` then takes the signal. Two consequences:
+
+- Code **before** the `receive` runs again on delivery — keep it idempotent, or
+  put it behind `ctx.loop` / `ctx.dedupe` as above.
+- Each name is a **one-shot slot per step** (a second `receive('x')` returns the
+  first payload) — use unique names: `approval:${id}`, `msg:${iteration}`.
+
 ### Parallel / scatter
 
 ```typescript

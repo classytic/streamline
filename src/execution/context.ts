@@ -12,8 +12,23 @@ import type {
 } from '../core/types.js';
 import type { WorkflowRunRepository } from '../storage/run.repository.js';
 import { AttemptSupersededError, NonRetriableError } from '../utils/errors.js';
-import { approxByteSize, guardPayloadBytes, guardPayloadSize } from '../utils/helpers.js';
+import {
+  approxByteSize,
+  guardPayloadBytes,
+  guardPayloadSize,
+  stripUndefined,
+} from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
+
+/** `dedupeCache` key prefix for `ctx.receive(name)` slots — reserved. */
+const RECEIVE_KEY_PREFIX = 'receive:';
+
+/** A `receive` slot holds `{ signalId, data }` (so a dataless signal still occupies a key). */
+function unwrapReceived<T>(slot: unknown): T {
+  return (
+    slot !== null && typeof slot === 'object' ? (slot as { data?: unknown }).data : undefined
+  ) as T;
+}
 
 export class WaitSignal extends Error {
   constructor(
@@ -140,15 +155,18 @@ export class StepContextImpl<TContext = Record<string, unknown>, TOutputs = Reco
       throw new Error(`Cannot update context: workflow ${this.runId} has been cancelled`);
     }
 
-    this.context[key] = value;
-    this.run.context[key] = value;
+    // Persist (and mirror) the undefined-stripped value — the driver would
+    // store a nested `undefined` as `null`.
+    const persisted = stripUndefined(value);
+    this.context[key] = persisted;
+    this.run.context[key] = persisted;
 
     // Use atomic update with cancellation guard to prevent overwriting cancelled workflows
     const result = await this.repository.updateOne(
       this.guard(),
       {
         $set: {
-          [`context.${String(key)}`]: value,
+          [`context.${String(key)}`]: persisted,
           updatedAt: new Date(),
         },
       },
@@ -171,6 +189,51 @@ export class StepContextImpl<TContext = Record<string, unknown>, TOutputs = Reco
 
   async waitFor(eventName: string, reason?: string): Promise<unknown> {
     throw new WaitSignal('event', reason || `Waiting for ${eventName}`, { eventName });
+  }
+
+  async receive<T = unknown>(name: string): Promise<T> {
+    if (typeof name !== 'string' || name === '' || name.includes('.') || name.startsWith('$')) {
+      throw new NonRetriableError(
+        `ctx.receive: invalid name ${JSON.stringify(name)} — it keys a field path, so it must ` +
+          `be non-empty, contain no '.', and not start with '$'.`,
+      );
+    }
+    if (this.signal.aborted) {
+      throw new Error(`Cannot receive: workflow ${this.runId} has been cancelled`);
+    }
+
+    const cacheKey = `${RECEIVE_KEY_PREFIX}${name}`;
+    const step = this.run.steps.find((s) => s.stepId === this.stepId);
+    const stepIndex = this.run.steps.findIndex((s) => s.stepId === this.stepId);
+    if (!step || stepIndex === -1) {
+      throw new Error(`ctx.receive: step "${this.stepId}" not found in run ${this.runId}`);
+    }
+
+    // Cache hit — consumed earlier in this step (the re-run after delivery,
+    // a retry, a crash replay). One-shot slot: never consumes a second signal.
+    const cache = step.dedupeCache ?? {};
+    if (Object.hasOwn(cache, cacheKey)) return unwrapReceived<T>(cache[cacheKey]);
+
+    // Atomic, owned consumption straight from the DB inbox.
+    const taken = await this.repository.takeSignal(this.guard(), {
+      stepIndex,
+      cacheKey,
+      name,
+    });
+    if (taken.status === 'refused') throw this.refusedError('receive');
+    if (taken.status === 'cached' || taken.status === 'taken') {
+      // Mirror in-memory: a retry of this attempt's run object hits the cache.
+      step.dedupeCache = { ...cache, [cacheKey]: taken.value };
+      if (taken.status === 'taken') {
+        const consumedId = taken.entry.id;
+        this.run.signals = this.run.signals?.filter((s) => s.id !== consumedId);
+      }
+      return unwrapReceived<T>(taken.value);
+    }
+
+    // Nothing yet: suspend. Delivery re-runs this step (not completes it), and
+    // this call then takes the signal from the inbox above.
+    throw new WaitSignal('event', `Waiting for ${name}`, { eventName: name, resume: 'rerun' });
   }
 
   async sleep(ms: number): Promise<void> {
@@ -593,9 +656,11 @@ export class StepContextImpl<TContext = Record<string, unknown>, TOutputs = Reco
    * `loop()` (which legitimately own the slot). Keeping the guard off the writer
    * lets scatter persist per-task progress without tripping its own guard.
    */
-  private async writeCheckpoint<T = unknown>(value: T): Promise<void> {
+  private async writeCheckpoint<T = unknown>(raw: T): Promise<void> {
     if (this.signal.aborted) return;
 
+    // What crash recovery would reload — the driver turns `undefined` into `null`.
+    const value = stripUndefined(raw);
     guardPayloadSize('checkpoint', value, {
       runId: this.runId,
       stepId: this.stepId,
@@ -643,7 +708,7 @@ export class StepContextImpl<TContext = Record<string, unknown>, TOutputs = Reco
       this.guard(),
       {
         $set: {
-          [`steps.${stepIndex}.output.__checkpoint.${key}`]: entry,
+          [`steps.${stepIndex}.output.__checkpoint.${key}`]: stripUndefined(entry),
           updatedAt: new Date(),
           lastHeartbeat: new Date(),
         },
@@ -677,8 +742,10 @@ export class StepContextImpl<TContext = Record<string, unknown>, TOutputs = Reco
     if (this.signal.aborted || !step) return value;
 
     // Budget guard: cache only if the step's total dedupe cache stays under
-    // ~10KB. Over budget ⇒ don't cache (run every time), warn once.
-    const candidate = { ...cache, [key]: value };
+    // ~10KB. Over budget ⇒ don't cache (run every time), warn once. The cached
+    // copy is what a replay reads back, so it is the undefined-stripped one.
+    const persisted = stripUndefined(value);
+    const candidate = { ...cache, [key]: persisted };
     const size = approxByteSize(candidate);
     if (size !== undefined && size > LIMITS.DEDUPE_MAX_BYTES) {
       logger.warn(
@@ -704,7 +771,7 @@ export class StepContextImpl<TContext = Record<string, unknown>, TOutputs = Reco
         this.guard(),
         {
           $set: {
-            [`steps.${stepIndex}.dedupeCache.${key}`]: value,
+            [`steps.${stepIndex}.dedupeCache.${key}`]: persisted,
             updatedAt: new Date(),
             lastHeartbeat: new Date(),
           },

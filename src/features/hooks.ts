@@ -35,6 +35,7 @@ import {
   workflowConcurrencyCounterRepository,
 } from '../storage/concurrency-counter.repository.js';
 import { type WorkflowRunRepository, workflowRunRepository } from '../storage/run.repository.js';
+import { stripUndefined } from '../utils/helpers.js';
 import { makeWaitCancelled } from './wait-resolution.js';
 
 export interface HookOptions {
@@ -313,6 +314,9 @@ async function resumeViaDb(
 
   const now = new Date();
   const stepId = run.steps[stepIndex]?.stepId;
+  // Becomes the step's (and possibly the run's) output — `undefined` keys
+  // would persist as `null`.
+  payload = stripUndefined(payload);
 
   // Derive the advance target BEFORE the write so step completion and the
   // `currentStepId` advance land in one update document.

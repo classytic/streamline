@@ -144,8 +144,12 @@ const steps = {
     // Wait for external event (human-in-the-loop)
     return ctx.wait('Approval needed', { orderId: '123' });
 
-    // Wait for named event
+    // Wait for named event — its payload COMPLETES this step (becomes the output)
     const event = await ctx.waitFor('payment.confirmed');
+
+    // Await a signal mid-step and CONTINUE (works inside ctx.loop). Code before it
+    // re-runs on delivery; names are one-shot per step (use `approval:${i}`).
+    const decision = await ctx.receive<{ approve: boolean }>('approval:1');
 
     // Heartbeat for long-running steps
     await ctx.heartbeat();

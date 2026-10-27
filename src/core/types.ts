@@ -320,6 +320,15 @@ export interface WaitingFor {
    */
   expiresAt?: Date | undefined;
   eventName?: string | undefined;
+  /**
+   * What delivering this `event` wait does. Absent (`ctx.waitFor`): the
+   * payload COMPLETES the step as its output. `'rerun'` (`ctx.receive`): the
+   * step flips back to claimable with its checkpoint (`__checkpoint`) and
+   * `dedupeCache` intact, the signal stays in the inbox, and the handler
+   * re-runs — its `ctx.receive(name)` then consumes the signal and the SAME
+   * step continues. Stored inside the Mixed `waitingFor` subdoc.
+   */
+  resume?: 'rerun' | undefined;
   data?: unknown;
   /**
    * Reconciliation cadence gate for poll-recoverable waits (`childWorkflow`
@@ -464,7 +473,7 @@ export interface RecurrencePattern {
 export interface SignalEntry {
   /** Caller-supplied `signalId` (dedupes pending duplicates) or a generated UUID. */
   id: string;
-  /** Matches `ctx.waitFor(name)`. */
+  /** Matches `ctx.waitFor(name)` or `ctx.receive(name)`. */
   name: string;
   data?: unknown;
   at: Date;
@@ -506,8 +515,9 @@ export interface WorkflowRun<TContext = Record<string, unknown>> {
   compensationAttemptId?: string | undefined;
   /**
    * Durable signal inbox — `signal(runId, name, data)` entries not yet consumed
-   * by a matching `ctx.waitFor(name)`. Delivery pulls the entry in the same
-   * atomic write that completes the wait.
+   * by a matching `ctx.waitFor(name)` / `ctx.receive(name)`. `waitFor`
+   * delivery pulls the entry in the same atomic write that completes the
+   * wait; `receive` pulls it in the same write that caches it on the step.
    */
   signals?: SignalEntry[] | undefined;
   /** Timezone-aware scheduling metadata (optional - only for scheduled workflows) */
@@ -811,7 +821,50 @@ export interface StepContext<
   getOutput: <T = unknown>(stepId: string) => T | undefined;
 
   wait: (reason: string, data?: unknown) => Promise<never>;
+  /**
+   * Suspend until the event/signal `eventName` arrives; its payload COMPLETES
+   * this step as the step's output (the handler does not continue past this
+   * call). For a mid-step await that continues the same step — e.g. inside
+   * `ctx.loop` — use {@link StepContext.receive}.
+   */
   waitFor: (eventName: string, reason?: string) => Promise<unknown>;
+  /**
+   * Durable mid-step await: resolve with the payload of the signal `name` and
+   * CONTINUE this step — unlike `waitFor`, which completes the step with it.
+   * Works inside `ctx.loop` (an agent loop that needs a human decision
+   * mid-way keeps its loop) and in plain steps.
+   *
+   *   - **Already in the inbox** (`workflow.signal(runId, name, data)` sent
+   *     earlier): consumed and returned immediately, no suspension.
+   *   - **Not yet:** the step suspends (`waitingFor.resume: 'rerun'`). On
+   *     delivery the step is re-run from its start with its checkpoint and
+   *     dedupe cache intact; this call then returns the payload. Code BEFORE
+   *     the `receive` therefore runs again on resumption — keep it idempotent,
+   *     or put it in `ctx.loop` / `ctx.dedupe` (completed loop iterations
+   *     never re-run).
+   *
+   * Consumption is atomic and owned: one guarded write pulls the inbox entry
+   * AND caches the payload on the step (`dedupeCache['receive:<name>']`), so a
+   * crash or retry after it returns the cached payload without waiting again.
+   * That makes each `name` a ONE-SHOT slot per step: a second
+   * `receive('x')` in the same step returns the first payload. Use unique
+   * names (`approval:${id}`, `msg:${iteration}`). Names must not contain `.`
+   * or start with `$`; the `receive:` dedupe-key prefix is reserved.
+   *
+   * Bus events (`eventBus.emit(name, { runId, data })`) and
+   * `workflow.resume(runId, data)` on a waiting `receive` are queued into the
+   * inbox under `name` and delivered the same way.
+   *
+   * @example Human decision inside an agent loop
+   * ```typescript
+   * const final = await ctx.loop({ messages: [] as Msg[] }, async (state, i) => {
+   *   const reply = await ctx.dedupe(`llm:${i}`, () => llm.chat(state.messages));
+   *   const decision = await ctx.receive<{ approve: boolean }>(`approval:${i}`);
+   *   return { state: { messages: [...state.messages, reply] }, done: !decision.approve };
+   * });
+   * ```
+   */
+  receive: <T = unknown>(name: string) => Promise<T>;
   sleep: (ms: number) => Promise<void>;
 
   /**

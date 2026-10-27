@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 2.12.0 — 2026-10-27
+
+### Added
+
+- **`ctx.receive(name)` — a durable mid-step await that continues the step.** Unlike
+  `ctx.waitFor` (which completes the step with the payload), `receive` returns the
+  payload to the handler, so it works inside `ctx.loop`. A queued signal is consumed
+  without suspending, by one owned write that pulls it from the inbox and caches it on
+  the step (`dedupeCache['receive:<name>']`) — a crash or retry afterwards reads the
+  cache. Otherwise the step suspends with `waitingFor.resume: 'rerun'`; delivery
+  (`signal()`, the scheduler's signal sweep, a bus event, `resume(runId, payload)`)
+  re-runs the step with its checkpoint and dedupe cache intact instead of completing
+  it, without spending a retry. Names are one-shot slots per step.
+
+### Fixed
+
+- **Persisted `undefined` read back as `null`.** The MongoDB driver stores an `undefined`
+  object value as `null`, so a step output, checkpoint / `ctx.loop` state, `ctx.dedupe`
+  value, `ctx.set` value, resume payload or signal with an optional field left
+  `undefined` came back with `null` (AI SDK messages in a loop checkpoint then failed
+  the SDK's own schema). These writes now drop `undefined` keys deeply from plain
+  objects and arrays first; Dates, Buffers, ObjectIds and class instances are untouched.
+
+
+### Changed
+
+- **Peer floors to the latest published:** `@classytic/mongokit >=3.43.1`, `@classytic/primitives >=0.35.0`, `@classytic/repo-core >=0.33.0`, `@opentelemetry/api >=1.10.0`, `mongoose >=9.11.4`.
 
 ## 2.11.0 — 2026-10-14
 

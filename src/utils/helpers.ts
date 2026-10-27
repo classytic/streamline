@@ -52,6 +52,60 @@ export function resolveBackoffMultiplier(
   return 1; // linear / fixed
 }
 
+/** A plain object literal (or `Object.create(null)`) — NOT a Date, Buffer, ObjectId or class instance. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object') return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Drop `undefined`-valued keys from a user payload, deeply, before it is
+ * persisted. The MongoDB driver stores an `undefined` object value as `null`,
+ * so `{ a: 1, b: undefined }` would read back as `{ a: 1, b: null }` — and a
+ * schema that allows "absent" but rejects `null` (an AI SDK message, a zod
+ * `.optional()`) then rejects the value it wrote itself.
+ *
+ * Recurses through plain objects and arrays only. Array ELEMENTS that are
+ * `undefined` are kept (removing them would shift indexes; they persist as
+ * `null`, same as JSON). Non-plain objects — Date, Buffer/Uint8Array,
+ * ObjectId, class instances — are returned untouched.
+ *
+ * Copy-on-write: returns the SAME reference when nothing had to be dropped, so
+ * the common case allocates nothing and identity-sensitive callers are safe.
+ */
+export function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    let copy: unknown[] | undefined;
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = value[i];
+      const next = stripUndefined(item);
+      if (next !== item) {
+        copy ??= value.slice();
+        copy[i] = next;
+      }
+    }
+    return (copy ?? value) as T;
+  }
+  if (!isPlainObject(value)) return value;
+
+  let copy: Record<string, unknown> | undefined;
+  for (const key of Object.keys(value)) {
+    const item = value[key];
+    if (item === undefined) {
+      copy ??= { ...value };
+      delete copy[key];
+      continue;
+    }
+    const next = stripUndefined(item);
+    if (next !== item) {
+      copy ??= { ...value };
+      copy[key] = next;
+    }
+  }
+  return (copy ?? value) as T;
+}
+
 /**
  * Approximate the persisted size of a JSON-document value in bytes (UTF-8
  * JSON length — close enough to BSON for guard purposes). Returns `undefined`

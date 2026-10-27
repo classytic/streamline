@@ -7,6 +7,7 @@ import { isTerminalState, RUN_MACHINE } from '../core/status.js';
 import type {
   RunMetrics,
   RunProgress,
+  SignalEntry,
   StepProgress,
   StepState,
   WorkflowDefinition,
@@ -24,6 +25,7 @@ import {
   toError,
   WorkflowNotFoundError,
 } from '../utils/errors.js';
+import { stripUndefined } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
 import { WorkflowRegistry } from '../workflow/registry.js';
 import { handleChildWorkflowWait } from './child-workflow.js';
@@ -1252,6 +1254,14 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
         // Tear down every channel for this (run, event) pair before resuming
         // — prevents a second delivery from calling resume() mid-flight.
         cleanupEventListeners(runId, this.eventListeners, this.container.eventBus);
+
+        // A `ctx.receive` wait takes the event through the durable inbox — even
+        // a dataless one (a `resume(runId)` without payload would deliver nothing).
+        const current = run ? this.findCurrentStep(run) : undefined;
+        if (current?.status === 'waiting' && current.waitingFor?.resume === 'rerun') {
+          await this.signal(runId, eventName, payload?.data);
+          return;
+        }
         await this.resume(runId, payload?.data);
       } catch (err) {
         this.container.eventBus.emit('engine:error', {
@@ -1334,6 +1344,9 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
    * For waiting workflows:
    * - If waiting for human input: payload is passed as the step output
    * - If waiting for timer/retry: continues execution from current step
+   * - If waiting in `ctx.receive(name)`: the step is NOT completed — a payload
+   *   is queued into the inbox under `name` and the step re-runs to receive it
+   *   (no payload: a queued `name` signal is delivered, else nothing happens)
    *
    * @param runId - Workflow run ID to resume
    * @param payload - Data to pass to the waiting step (becomes step output)
@@ -1422,8 +1435,10 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
   /**
    * Durable signal (`signal(runId, name, data)`): unlike a bus/pub-sub event it
    * is never lost to timing — it waits in the run's inbox until a matching
-   * `ctx.waitFor(name)` consumes it, even across restarts. Delivered at most
-   * once: the inbox entry is pulled in the same write that completes the wait.
+   * `ctx.waitFor(name)` / `ctx.receive(name)` consumes it, even across
+   * restarts. Delivered at most once: the inbox entry is pulled in the same
+   * write that completes the wait (`waitFor`) or caches it on the step
+   * (`receive`, whose wait re-runs the step to take it).
    *
    *   - `delivered` — the run was waiting on `name`; it resumed with `data`.
    *   - `queued` — stored; the next `waitFor(name)` receives it.
@@ -1437,7 +1452,13 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     data?: unknown,
     options: { signalId?: string } = {},
   ): Promise<{ status: 'delivered' | 'queued' | 'duplicate'; run: WorkflowRun<TContext> }> {
-    const entry = { id: options.signalId ?? randomUUID(), name, data, at: new Date() };
+    // Stripped whole: `data: undefined` (or an undefined inside it) would persist as `null`.
+    const entry: SignalEntry = stripUndefined({
+      id: options.signalId ?? randomUUID(),
+      name,
+      data,
+      at: new Date(),
+    });
     const pushed = await this.container.repository.pushSignal(runId, entry, SIGNAL_INBOX_CAP, {
       dedupe: options.signalId !== undefined,
     });
@@ -1511,9 +1532,12 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
       return false;
     }
 
-    const { run: advanced, won } = await this.executor.resumeStep(version.run, entry.data, {
-      signalId: entry.id,
-    });
+    // `ctx.receive` wait: re-run the step instead of completing it. The signal
+    // stays in the inbox; the handler's `receive` consumes it (owned + atomic).
+    const { run: advanced, won } =
+      step?.waitingFor?.resume === 'rerun'
+        ? await this.executor.rearmStep(version.run)
+        : await this.executor.resumeStep(version.run, entry.data, { signalId: entry.id });
     this.container.cache.set(advanced);
     if (won) cleanupEventListeners(runId, this.eventListeners, this.container.eventBus);
     return won;
@@ -1574,6 +1598,17 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
       ) {
         await this.handleBranchJoinWait(runId, run);
         return (await this.get(runId)) ?? run;
+      }
+
+      // `ctx.receive` wait — never completed by a resume. An explicit payload
+      // is queued into the inbox under the wait's name and delivered like
+      // `signal()` (the step re-runs and its `receive` consumes it). No payload
+      // and nothing queued (the inbox case returned above): nothing to deliver,
+      // the run stays waiting — re-running would only suspend again.
+      if (stepState?.status === 'waiting' && stepState.waitingFor?.resume === 'rerun') {
+        const eventName = stepState.waitingFor.eventName;
+        if (payload === undefined || !eventName) return (await this.get(runId)) ?? run;
+        return (await this.signal(runId, eventName, payload)).run;
       }
 
       // If step is 'waiting' (explicit wait/sleep/waitFor), complete it with payload

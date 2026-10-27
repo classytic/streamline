@@ -616,9 +616,10 @@ export interface Workflow<TContext, TInput = unknown> {
     options?: { reason?: string } & ControlOptions,
   ) => Promise<WorkflowRun<TContext>>;
   /**
-   * Durable signal for `ctx.waitFor(name)`. Never lost to timing: delivered now
-   * when the run waits on `name`, otherwise queued in the run's inbox until the
-   * next `waitFor(name)` — across restarts. At most once per signal; pass
+   * Durable signal for `ctx.waitFor(name)` / `ctx.receive(name)`. Never lost to
+   * timing: delivered now when the run waits on `name`, otherwise queued in the
+   * run's inbox until the next `waitFor(name)` / `receive(name)` — across
+   * restarts. At most once per signal; pass
    * `signalId` to make retried sends idempotent while pending. Tenant-scoped.
    * (Bus events via `eventBus.emit` stay fire-and-forget.)
    */

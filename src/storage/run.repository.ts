@@ -42,6 +42,7 @@ import {
   type TenantFilterOptions,
   tenantFilterPlugin,
 } from '../plugins/tenant-filter.plugin.js';
+import { stripUndefined } from '../utils/helpers.js';
 import { WorkflowRunModel } from './models.js';
 import { CommonQueries, staleHeartbeatOr } from './query-builder.js';
 import { type MongoUpdate, normalizeUpdate } from './update-builders.js';
@@ -925,6 +926,67 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
         bypassTenant: true,
       },
     )) as LeanWorkflowRun | null;
+  }
+
+  /**
+   * `ctx.receive(name)`: consume the OLDEST pending inbox signal named `name`
+   * into `steps.<stepIndex>.dedupeCache.<cacheKey>`. The inbox is read from
+   * the DB (the caller's in-memory run can be stale), under `filter` — the
+   * step attempt's owner + not-cancelled guard. The consuming write is ONE
+   * update, guarded by that same filter AND the entry still being pending: it
+   * `$pull`s the entry and `$set`s the cache slot together, so a crash can
+   * neither lose the payload nor deliver it twice, and a superseded attempt
+   * consumes nothing.
+   *
+   *   - `cached`  — the slot was already filled (a re-run after a consume).
+   *   - `taken`   — this call consumed `entry`.
+   *   - `empty`   — no pending signal named `name`.
+   *   - `refused` — `filter` matched nothing (cancelled / attempt superseded).
+   */
+  async takeSignal(
+    filter: Record<string, unknown>,
+    target: { stepIndex: number; cacheKey: string; name: string },
+  ): Promise<
+    | { status: 'cached'; value: unknown }
+    | { status: 'taken'; entry: SignalEntry; value: unknown }
+    | { status: 'empty' }
+    | { status: 'refused' }
+  > {
+    const cachePath = `steps.${target.stepIndex}.dedupeCache.${target.cacheKey}`;
+    // A competing consumer can only be ANOTHER owner of this step, which the
+    // guard rules out — so a lost CAS means the entry vanished (re-read).
+    // Bounded anyway: a pathological loop ends in `empty`, i.e. suspend.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const [doc] = (await this.findAll(filter, {
+        limit: 1,
+        lean: true,
+        select: 'signals steps.dedupeCache',
+        bypassTenant: true,
+      } as Parameters<Repository<WorkflowRun>['findAll']>[1])) as LeanWorkflowRun[];
+      if (!doc) return { status: 'refused' };
+
+      const cache = doc.steps?.[target.stepIndex]?.dedupeCache;
+      if (cache && Object.hasOwn(cache, target.cacheKey)) {
+        return { status: 'cached', value: cache[target.cacheKey] };
+      }
+      const entry = doc.signals?.find((s) => s.name === target.name);
+      if (!entry) return { status: 'empty' };
+
+      // Wrapped so a dataless signal still leaves a key behind (`$set` of
+      // `undefined` would write nothing and the slot would look unfilled).
+      const value = stripUndefined({ signalId: entry.id, data: entry.data });
+      const now = new Date();
+      const taken = await super.findOneAndUpdate(
+        { ...filter, 'signals.id': entry.id },
+        {
+          $pull: { signals: { id: entry.id } },
+          $set: { [cachePath]: value, updatedAt: now, lastHeartbeat: now },
+        },
+        { returnDocument: 'after', select: '_id', bypassTenant: true },
+      );
+      if (taken) return { status: 'taken', entry, value };
+    }
+    return { status: 'empty' };
   }
 
   /**

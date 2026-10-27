@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { RETRY, TIMING } from '../config/constants.js';
 import type { WorkflowEventBus } from '../core/events.js';
 import { deriveRunStatus } from '../core/status.js';
-import type { StepHandler, StepState, WorkflowRun } from '../core/types.js';
+import type { StepHandler, StepState, WaitingFor, WorkflowRun } from '../core/types.js';
 import { isConditionalStep, shouldSkipStep } from '../features/conditional.js';
 import type { WorkflowCache } from '../storage/cache.js';
 import type { WorkflowRunRepository } from '../storage/run.repository.js';
@@ -24,6 +24,7 @@ import {
   calculateRetryDelay,
   guardPayloadSize,
   resolveBackoffMultiplier,
+  stripUndefined,
 } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
 import type { WorkflowRegistry } from '../workflow/registry.js';
@@ -83,8 +84,10 @@ function stableStringify(value: unknown): string {
 interface WaitSignalData {
   /** Resume time for timer-based waits (ctx.sleep) */
   resumeAt?: Date;
-  /** Event name for event-based waits (ctx.waitFor) */
+  /** Event name for event-based waits (ctx.waitFor / ctx.receive) */
   eventName?: string;
+  /** `'rerun'` for `ctx.receive` — delivery re-runs the step (see `WaitingFor.resume`). */
+  resume?: 'rerun';
   /** Additional user-provided data */
   [key: string]: unknown;
 }
@@ -602,13 +605,17 @@ export class StepExecutor<TContext = Record<string, unknown>> {
         throw new NonRetriableError(guard.reason ?? `Step "${stepId}" rejected by task guard`);
       }
 
-      const output = await this.executeWithTimeout(
-        handler,
-        ctx,
-        step.timeout || this.registry.definition.defaults?.timeout,
-        run._id,
-        abortController,
-        owner,
+      // Persisted (and mirrored) without `undefined` keys — the driver would
+      // store them as `null`, and the output must read back as it was written.
+      const output = stripUndefined(
+        await this.executeWithTimeout(
+          handler,
+          ctx,
+          step.timeout || this.registry.definition.defaults?.timeout,
+          run._id,
+          abortController,
+          owner,
+        ),
       );
 
       // Inline-payload guard: warn over 1MB, throw NON-retriable past the
@@ -891,22 +898,24 @@ export class StepExecutor<TContext = Record<string, unknown>> {
     // reclaimable even if its handler never ran. Other wait types (timer/event/
     // human/webhook) are woken by their own mechanisms and don't need this.
     const needsReconcileSeed = signal.type === 'childWorkflow' || signal.type === 'branchJoin';
-    const stepState = await this.updateStepState(run, stepId, {
-      status: 'waiting',
-      waitingFor: {
-        type: signal.type,
-        reason: signal.reason,
-        resumeAt: signalData?.resumeAt,
-        // Promote a caller-provided deadline (`ctx.wait(reason, { expiresAt })`)
-        // to a first-class field so the scheduler's expiry sweep can match it
-        // by `waitingFor.expiresAt <= now`. Only meaningful for human/webhook
-        // waits; harmless on others (the sweep filters on type).
-        expiresAt: signalData?.expiresAt as Date | undefined,
-        eventName: signalData?.eventName,
-        data: signal.data,
-        ...(needsReconcileSeed ? { nextReconcileAt: new Date() } : {}),
-      },
+    // Stripped as a whole: the absent optional fields below (and any undefined
+    // in the caller's `ctx.wait(reason, data)`) must not persist as `null`.
+    const waitingFor: WaitingFor = stripUndefined({
+      type: signal.type,
+      reason: signal.reason,
+      resumeAt: signalData?.resumeAt,
+      // Promote a caller-provided deadline (`ctx.wait(reason, { expiresAt })`)
+      // to a first-class field so the scheduler's expiry sweep can match it
+      // by `waitingFor.expiresAt <= now`. Only meaningful for human/webhook
+      // waits; harmless on others (the sweep filters on type).
+      expiresAt: signalData?.expiresAt as Date | undefined,
+      eventName: signalData?.eventName,
+      // `ctx.receive` — delivery re-runs the step instead of completing it.
+      ...(signalData?.resume === 'rerun' ? { resume: 'rerun' as const } : {}),
+      data: signal.data,
+      ...(needsReconcileSeed ? { nextReconcileAt: new Date() } : {}),
     });
+    const stepState = await this.updateStepState(run, stepId, { status: 'waiting', waitingFor });
 
     this.eventBus.emit('step:waiting', { runId: run._id, stepId, data: signal.data });
     this.eventBus.emit('workflow:waiting', { runId: run._id, data: signal.data });
@@ -1114,7 +1123,7 @@ export class StepExecutor<TContext = Record<string, unknown>> {
     return {
       version: {
         version: nextVersion,
-        output: priorOutput,
+        output: stripUndefined(priorOutput),
         at: new Date(),
         attempt: priorStep.attempts,
       },
@@ -1367,6 +1376,79 @@ export class StepExecutor<TContext = Record<string, unknown>> {
   }
 
   /**
+   * Deliver a `ctx.receive` wait (`waitingFor.resume === 'rerun'`): flip the
+   * step back to `pending` so the next claim re-runs its handler — WITHOUT
+   * completing it. Its `output` (the `__checkpoint` slot) and `dedupeCache`
+   * are untouched, and the signal stays in the inbox for the handler's
+   * `receive` to consume. The caller drives execution.
+   *
+   * CAS on the step still being a waiting re-run wait (and the run neither
+   * cancelled nor paused), so concurrent deliverers resolve to one winner.
+   * `attempts` is decremented so the re-run's claim restores the SAME attempt
+   * number — resuming a receive is not a retry and must not eat the step's
+   * retry budget.
+   *
+   * @returns `{ run, won }` — `won:false` means another deliverer won (or the
+   *   run was cancelled/paused); the run is the freshest persisted state.
+   */
+  async rearmStep(
+    run: WorkflowRun<TContext>,
+  ): Promise<{ run: WorkflowRun<TContext>; won: boolean }> {
+    run = toPlainRun(run);
+    const stepId = run.currentStepId;
+    if (!stepId) {
+      throw new InvalidStateError('resume step', run.status, ['waiting'], { runId: run._id });
+    }
+    const { index: stepIndex, step: stepState } = this.findStepOrThrow(run, stepId);
+    if (stepState.status !== 'waiting' || stepState.waitingFor?.resume !== 'rerun') {
+      throw new InvalidStateError('rearm step', stepState.status, ['waiting'], {
+        runId: run._id,
+        stepId,
+      });
+    }
+
+    const now = new Date();
+    const result = await this.repository.updateOne(
+      {
+        _id: run._id,
+        ...CANCELLED_GUARD,
+        ...NOT_PAUSED,
+        [`steps.${stepIndex}.status`]: 'waiting',
+        [`steps.${stepIndex}.waitingFor.resume`]: 'rerun',
+      },
+      {
+        $set: {
+          [`steps.${stepIndex}.status`]: 'pending',
+          status: 'running',
+          lastHeartbeat: now,
+          updatedAt: now,
+        },
+        $unset: { [`steps.${stepIndex}.waitingFor`]: '' },
+        $inc: { [`steps.${stepIndex}.attempts`]: -1 },
+      },
+      { bypassTenant: true },
+    );
+
+    if (result.modifiedCount === 0) {
+      this.cache.delete(run._id);
+      const current = (await this.repository.getById(run._id)) as WorkflowRun<TContext> | null;
+      return { run: current ?? run, won: false };
+    }
+
+    run.steps = applyStepUpdates(stepId, run.steps, {
+      status: 'pending',
+      waitingFor: undefined,
+      attempts: Math.max(0, stepState.attempts - 1),
+    });
+    run.status = 'running';
+    run.lastHeartbeat = now;
+    run.updatedAt = now;
+
+    this.eventBus.emit('workflow:resumed', { runId: run._id, stepId });
+    return { run, won: true };
+  }
+
+  /**
    * Resume a waiting step with payload.
    * Marks the step as done and continues to next step.
    *
@@ -1389,6 +1471,8 @@ export class StepExecutor<TContext = Record<string, unknown>> {
     consume?: { signalId: string },
   ): Promise<{ run: WorkflowRun<TContext>; won: boolean }> {
     run = toPlainRun(run);
+    // The payload becomes the step's (and possibly the run's) output.
+    payload = stripUndefined(payload);
     const stepId = run.currentStepId;
     if (!stepId) {
       throw new InvalidStateError('resume step', run.status, ['waiting'], { runId: run._id });
