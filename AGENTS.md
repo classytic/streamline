@@ -21,7 +21,8 @@
 - **src/execution/engine.ts**: WorkflowEngine — lifecycle management, idempotency, cancelOn, concurrency
 - **src/execution/executor.ts**: StepExecutor — atomic step execution, timeouts, retries, abort
 - **src/execution/context.ts**: StepContextImpl — handler API (wait, sleep, scatter, checkpoint, log)
-- **src/execution/smart-scheduler.ts**: Adaptive polling, circuit breaker, stale recovery, priority
+- **src/execution/smart-scheduler.ts**: Multi-workflow scheduler: one `findDueWork` read per idle tick with backoff to `maxIdleInterval`, adaptive polling, circuit breaker, stale recovery, per-workflow dispatch, read telemetry
+- **src/execution/scheduler-pool.ts**: One shared scheduler per process per (repository, scheduler config); worker engines attach, producers never do; in-process and shared-transport wake
 - **src/storage/run.model.ts**: Mongoose schema with indexes (idempotencyKey, concurrencyKey, priority)
 - **src/storage/run.repository.ts**: `WorkflowRunRepository extends Repository<WorkflowRun>` — tenant-scoped atomic `updateOne` (with `normalizeUpdate` guardrail), bounded existence probes (`countRunning`, `hasWaitingWorkflows`, `hasConcurrencyDrafts`), and scheduler-claim queries
 - **src/storage/update-builders.ts**: Mongo update-doc builders used across the engine (`MongoUpdate`, `normalizeUpdate`, `runSet`, `runSetUnset`, `buildStepUpdateOps`, `applyStepUpdates`, `toPlainRun`). Raw operators by design — streamline is Mongo-only, so the repo-core Update IR's portability value is zero here.

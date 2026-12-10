@@ -147,17 +147,17 @@ describe('scheduler — health', () => {
       adaptivePolling: false,
     });
     // A database call that never answers: the poll in flight never finishes,
-    // so the loop never re-arms its next poll.
+    // so the loop never re-arms its next poll. `findDueWork` is every poll's first read.
     const repo = env.container.repository;
-    const original = repo.getReadyToResume;
-    repo.getReadyToResume = () => new Promise(() => {});
+    const original = repo.findDueWork;
+    repo.findDueWork = () => new Promise(() => {});
     try {
       s.start(); // first poll runs at once — and hangs
       expect(s.isHealthy()).toBe(true);
       await env.eventually(() => expect(s.isHealthy()).toBe(false), { timeout: 3_000 });
       expect(s.getStats().isPolling).toBe(true); // it "runs" — it just does nothing
     } finally {
-      repo.getReadyToResume = original;
+      repo.findDueWork = original;
       s.stop();
     }
   });

@@ -103,8 +103,12 @@ describe('declarative parallel + durable join', () => {
       const data = r.steps[0]?.waitingFor?.data as { branches?: Array<{ childRunId?: string }> };
       return r.status === 'waiting' && (data?.branches ?? []).every((b) => b.childRunId);
     });
+    // A branch's listener is registered just after its childRunId write lands, so the read
+    // above can see both ids a moment before the last listener is on the bus.
+    await env.eventually(() =>
+      expect(bus.listenerCount('workflow:completed') - baseline).toBeGreaterThanOrEqual(2),
+    ); // one per branch (+ the engine's own)
     const armed = bus.listenerCount('workflow:completed');
-    expect(armed - baseline).toBeGreaterThanOrEqual(2); // one per branch (+ the engine's own)
 
     // Reconcile polls (the scheduler's branch-join sweep) while quorum is unmet:
     // each used to re-arm a listener for EVERY branch.

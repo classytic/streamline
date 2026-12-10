@@ -252,7 +252,60 @@ await workflow.rewindTo(runId, 'some-earlier');  // external rewind
 
 ### Long-running steps
 
-Heartbeats fire automatically every 30 s. Use `ctx.heartbeat()` inside tight loops to push a beat between batches. After `TIMING.HEARTBEAT_FAILURE_ABORT_THRESHOLD` (default 5) consecutive heartbeat-write failures, the executor aborts the step so the stale-detector can't cause a double execution.
+Heartbeats fire automatically every `scheduler.heartbeatInterval` (30 s by default; see [Crash detection timing](#crash-detection-timing)). Use `ctx.heartbeat()` inside tight loops to push a beat between batches. After `TIMING.HEARTBEAT_FAILURE_ABORT_THRESHOLD` (default 5) consecutive heartbeat-write failures, the executor aborts the step so the stale-detector can't cause a double execution.
+
+### Crash detection timing
+
+A worker that dies mid-step stops heartbeating; another worker's scheduler reclaims the run once its last heartbeat is older than `staleThreshold`, and re-executes the unfinished step. Four knobs, set per workflow under `scheduler`:
+
+| option | default | what it does |
+|---|---|---|
+| `heartbeatInterval` | 30 000 ms | how often a running step (and a compensation walk) writes `lastHeartbeat` |
+| `staleThreshold` | 300 000 ms | a running run whose last heartbeat is older than this is reclaimed |
+| `staleCheckInterval` | 300 000 ms | the first idle discovery tick: how soon an idle scheduler looks for stale runs and runs other processes wrote |
+| `maxIdleInterval` | max(`staleCheckInterval`, 60 000) ms | the ceiling the idle tick doubles up to while nothing is found |
+
+Worst-case time from a crash to recovery: `staleThreshold + maxIdleInterval` (10 min with the defaults). While the scheduler is polling, its poll interval (at most `maxPollInterval`) takes the place of the idle tick.
+
+`createWorkflow` refuses, with a `RecoveryTimingError` (`code: 'workflow.config.invalid_recovery_timing'`), a `staleThreshold` under 2 x `heartbeatInterval` (a live run would be reclaimed between two beats) and any non-positive interval. To detect crashes in about 15 s:
+
+```typescript
+createWorkflow('provision', {
+  scheduler: { heartbeatInterval: 5_000, staleThreshold: 10_000, staleCheckInterval: 5_000 },
+  steps: { /* ... */ },
+});
+```
+
+A shorter heartbeat costs one write per running step per interval; a shorter idle tick costs one query per process per tick.
+
+### Idle database traffic
+
+Every worker engine in a process that shares a repository and a scheduler config shares ONE scheduler. Its reads are scoped `workflowId: { $in: [...] }` to the attached workflows, and each run is dispatched only to its own workflow's engine (version-pinned when several engines share an id). A producer (`role: 'producer'`) never attaches.
+
+While idle, the scheduler makes one read per discovery tick (`findDueWork`: one query over every kind of due work), however many workflows it serves. The tick starts at `staleCheckInterval`, doubles while nothing is found, stops at `maxIdleInterval`, and resets when work appears. A wait with no deadline (no `resumeAt`, `expiresAt` or reconcile time) is not due work and keeps nothing polling. While busy, each poll reads `findDueWork` first and runs its recovery and admission reads only when it found something; polling stops after `idleTimeout` of empty polls.
+
+How soon new work is picked up:
+
+| written by | picked up |
+|---|---|
+| this process (a worker `start`, or an in-process producer) | at once |
+| another process, on a shared `eventTransport` (Redis, Kafka) | at once: its `streamline:workflow.started` wakes the scheduler |
+| another process, no shared transport | within `maxIdleInterval` of becoming due |
+
+A draft queued by `concurrency` whose slot is full is held back the same way: a failed promotion leaves that workflow's drafts out of the reads, and the re-check backs off from `staleCheckInterval` to `maxIdleInterval`. A slot released in this process (a run of the key ending or cancelled here) re-checks at once; a slot released by another process is seen within `maxIdleInterval`.
+
+A fast pickup while busy with a cheap idle ceiling:
+
+```typescript
+const scheduler = {
+  staleCheckInterval: 2_000, basePollInterval: 2_000, minPollInterval: 2_000, maxPollInterval: 2_000,
+  maxIdleInterval: 60_000, // idle: at most one read a minute for the whole process
+};
+```
+
+`createWorkflow` and `configure` throw `SchedulerConfigError` (`code: 'workflow.config.invalid_scheduler'`, 400) for a non-positive interval or count, `minPollInterval > basePollInterval`, `basePollInterval > maxPollInterval` (pairs checked when you set both), and a `maxIdleInterval` below `staleCheckInterval`.
+
+`engine.getSchedulerStats()` reports the shared scheduler: `reads` by loop (`discovery`, `poll`, `recovery`), `queriesPerMinute`, `discoveryInterval` and `workflowIds`. The same figures are emitted as `scheduler:reads` every `telemetryInterval` (60 s; `0` turns it off).
 
 ### Step middleware (observability seam)
 

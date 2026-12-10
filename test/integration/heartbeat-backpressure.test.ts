@@ -18,7 +18,6 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { TIMING } from '../../src/config/constants.js';
 import { useStreamlineEnv } from '../helpers/index.js';
 
 const env = useStreamlineEnv();
@@ -29,22 +28,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-// We're manipulating the executor's heartbeat interval and the repository's
-// `updateOne` method to simulate failures quickly. Keep these helpers small
-// and close to the test so the wiring stays obvious.
-function speedUpHeartbeat(ms = 20): () => void {
-  const original = TIMING.HEARTBEAT_INTERVAL_MS;
-  (TIMING as unknown as { HEARTBEAT_INTERVAL_MS: number }).HEARTBEAT_INTERVAL_MS = ms;
-  return () => {
-    (TIMING as unknown as { HEARTBEAT_INTERVAL_MS: number }).HEARTBEAT_INTERVAL_MS = original;
-  };
-}
+// A 20 ms heartbeat (per workflow) and a faulty repository `updateOne` simulate an outage quickly.
+const FAST_HEARTBEAT = { heartbeatInterval: 20 };
 
 describe('heartbeat backpressure', () => {
   it('aborts the step after HEARTBEAT_FAILURE_ABORT_THRESHOLD consecutive failures', async () => {
-    const restoreInterval = speedUpHeartbeat(20);
-
     const wf = env.workflow('heartbeat-abort', {
+      scheduler: FAST_HEARTBEAT,
       steps: {
         slow: async (ctx) => {
           // Block long enough for the heartbeat loop to tick past the
@@ -96,7 +86,6 @@ describe('heartbeat backpressure', () => {
       result = await wf.execute(run._id);
     } finally {
       spy.mockRestore();
-      restoreInterval();
       wf.container.eventBus.off('engine:error', onError);
     }
 
@@ -119,9 +108,8 @@ describe('heartbeat backpressure', () => {
   });
 
   it('a few transient heartbeat failures (below threshold) do NOT abort the step', async () => {
-    const restoreInterval = speedUpHeartbeat(20);
-
     const wf = env.workflow('heartbeat-transient', {
+      scheduler: FAST_HEARTBEAT,
       steps: {
         quick: async () => 'ok',
       },
@@ -163,7 +151,6 @@ describe('heartbeat backpressure', () => {
       result = await wf.execute(run._id);
     } finally {
       vi.restoreAllMocks();
-      restoreInterval();
       wf.container.eventBus.off('engine:error', onError);
     }
 

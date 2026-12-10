@@ -242,20 +242,24 @@ export class WorkflowQueryBuilder {
 // ============================================================================
 
 /**
- * Apply an engine-scoping `workflowId` filter to a builder when supplied.
- *
- * v2.4.0 distributed-correctness fix: every scheduler pickup query is scoped
- * to the owning engine's `workflowId` so engine B's scheduler can never claim
- * or execute engine A's run (which would run B's step graph against A's run →
- * step-not-found failure). When `workflowId` is omitted the filter is dropped
- * (back-compat for the legacy unscoped sweeps and existence probes that
- * deliberately span all workflows).
+ * Which workflows a scheduler query may return: one id, a list (a shared scheduler serving
+ * several workflows), or omitted for an unscoped sweep. A scheduler only ever dispatches a run
+ * to the engine registered for that run's `workflowId`.
  */
+export type WorkflowScope = string | readonly string[];
+
+/** The `workflowId` clause for a scope; `{}` when unscoped. */
+export function workflowIdMatch(scope: WorkflowScope | undefined): Record<string, unknown> {
+  if (scope === undefined) return {};
+  if (typeof scope === 'string') return { workflowId: scope };
+  return scope.length === 1 ? { workflowId: scope[0] } : { workflowId: { $in: [...scope] } };
+}
+
 function withMaybeWorkflowId(
   builder: WorkflowQueryBuilder,
-  workflowId?: string,
+  workflowId?: WorkflowScope,
 ): WorkflowQueryBuilder {
-  return workflowId ? builder.withWorkflowId(workflowId) : builder;
+  return builder.where(workflowIdMatch(workflowId));
 }
 
 export const CommonQueries = {
@@ -265,13 +269,13 @@ export const CommonQueries = {
       .notPaused()
       .build(),
 
-  readyForRetry: (now?: Date, workflowId?: string) =>
+  readyForRetry: (now?: Date, workflowId?: WorkflowScope) =>
     withMaybeWorkflowId(
       WorkflowQueryBuilder.create().withStatus(RUN_STATUS.WAITING).notPaused().withRetryReady(now),
       workflowId,
     ).build(),
 
-  readyToResume: (now?: Date, workflowId?: string) =>
+  readyToResume: (now?: Date, workflowId?: WorkflowScope) =>
     withMaybeWorkflowId(
       WorkflowQueryBuilder.create().withStatus(RUN_STATUS.WAITING).notPaused().withTimerReady(now),
       workflowId,
@@ -281,7 +285,7 @@ export const CommonQueries = {
    * Runs whose human/webhook wait has expired (`waitingFor.expiresAt <= now`).
    * The scheduler resumes each with a timeout sentinel. See `withExpiredWait`.
    */
-  expiredWaits: (now?: Date, workflowId?: string) =>
+  expiredWaits: (now?: Date, workflowId?: WorkflowScope) =>
     withMaybeWorkflowId(
       WorkflowQueryBuilder.create().withStatus(RUN_STATUS.WAITING).notPaused().withExpiredWait(now),
       workflowId,
@@ -293,7 +297,7 @@ export const CommonQueries = {
    * Pass `reconcileBefore` (typically `now`) to honour the cadence gate;
    * omit it to match every childWorkflow wait (existence probes).
    */
-  childWaiting: (reconcileBefore?: Date, workflowId?: string) =>
+  childWaiting: (reconcileBefore?: Date, workflowId?: WorkflowScope) =>
     withMaybeWorkflowId(
       WorkflowQueryBuilder.create()
         .withStatus(RUN_STATUS.WAITING)
@@ -308,7 +312,7 @@ export const CommonQueries = {
    * (typically `now`) to honour the cadence gate; omit it for existence
    * probes.
    */
-  branchJoinWaiting: (reconcileBefore?: Date, workflowId?: string) =>
+  branchJoinWaiting: (reconcileBefore?: Date, workflowId?: WorkflowScope) =>
     withMaybeWorkflowId(
       WorkflowQueryBuilder.create()
         .withStatus(RUN_STATUS.WAITING)
@@ -317,7 +321,7 @@ export const CommonQueries = {
       workflowId,
     ).build(),
 
-  staleRunning: (thresholdMs: number, workflowId?: string) =>
+  staleRunning: (thresholdMs: number, workflowId?: WorkflowScope) =>
     withMaybeWorkflowId(
       WorkflowQueryBuilder.create()
         .withStatus(RUN_STATUS.RUNNING)
@@ -336,7 +340,7 @@ export const CommonQueries = {
    * real heartbeat so this sweep does not race a live, in-flight rollback —
    * only a genuinely crashed one (stale heartbeat) is reclaimed.
    */
-  staleCompensating: (thresholdMs: number, workflowId?: string) =>
+  staleCompensating: (thresholdMs: number, workflowId?: WorkflowScope) =>
     withMaybeWorkflowId(
       WorkflowQueryBuilder.create()
         .withStatus(RUN_STATUS.COMPENSATING)
@@ -351,15 +355,15 @@ export const CommonQueries = {
    * keys on `updatedAt` (the failure write stamps it; a failed run does not
    * heartbeat), so a live inline entry, milliseconds later, is never raced.
    */
-  failedAwaitingCompensation: (thresholdMs: number, workflowId?: string) => ({
+  failedAwaitingCompensation: (thresholdMs: number, workflowId?: WorkflowScope) => ({
     status: RUN_STATUS.FAILED,
     compensationDue: true,
     paused: { $ne: true },
     updatedAt: { $lt: new Date(Date.now() - thresholdMs) },
-    ...(workflowId !== undefined ? { workflowId } : {}),
+    ...workflowIdMatch(workflowId),
   }),
 
-  scheduledReady: (now?: Date, workflowId?: string) =>
+  scheduledReady: (now?: Date, workflowId?: WorkflowScope) =>
     withMaybeWorkflowId(
       WorkflowQueryBuilder.create()
         .withStatus(RUN_STATUS.DRAFT)

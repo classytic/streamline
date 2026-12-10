@@ -148,11 +148,12 @@ Streamline supports multiple workers processing workflows concurrently:
 
 ### SmartScheduler Behavior
 
-- **Base poll interval:** 60s
-- **Min poll interval:** 10s (under load)
-- **Max poll interval:** 300s (idle)
+- **One scheduler per process** for all worker workflows on a repository and config; reads are `workflowId: { $in }` scoped, each run goes to its own engine
+- **Idle:** one `findDueWork` read per tick; the tick starts at `staleCheckInterval` (5 min) and doubles to `maxIdleInterval` (default max(`staleCheckInterval`, 60 s)). A wait with no deadline does not keep it polling
+- **Busy:** base poll 60s, min 10s (under load), max 300s; stops after `idleTimeout` of empty polls
+- **Wake:** an in-process start or a remote `streamline:workflow.started` on a shared transport wakes it at once; otherwise new work waits at most `maxIdleInterval`
 - **Circuit breaker:** Opens after consecutive errors, auto-recovers
-- Emits `scheduler:error` and `scheduler:circuit-open` events
+- Emits `scheduler:error`, `scheduler:circuit-open` and `scheduler:reads` (reads by loop, queries/min)
 
 ### Heartbeat for Long-Running Steps
 

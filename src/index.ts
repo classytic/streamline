@@ -11,7 +11,7 @@ export * from './core/status.js';
  * Includes: WorkflowDefinition, WorkflowRun, Step, StepContext, etc.
  */
 export * from './core/types.js';
-export type { WorkflowEngineOptions } from './execution/engine.js';
+export type { WorkflowEngineOptions, WorkflowRole } from './execution/engine.js';
 /**
  * Direct engine access for advanced use cases.
  * Most users should use createWorkflow instead.
@@ -328,7 +328,12 @@ export { executeParallel } from './features/parallel.js';
  * Scheduler configuration and stats for customizing and monitoring polling behavior.
  * Most users don't need this - engine handles it automatically.
  */
-export type { SchedulerStats, SmartSchedulerConfig } from './execution/smart-scheduler.js';
+export type {
+  SchedulerReadCounts,
+  SchedulerReadsPayload,
+  SchedulerStats,
+  SmartSchedulerConfig,
+} from './execution/smart-scheduler.js';
 
 // ============================================================================
 // Hook Registry - For External Workflow Resume
@@ -409,6 +414,8 @@ export {
   InvalidStateError,
   MaxRetriesExceededError,
   NonRetriableError,
+  RecoveryTimingError,
+  SchedulerConfigError,
   StepNotFoundError,
   StepTimeoutError,
   WorkflowError,

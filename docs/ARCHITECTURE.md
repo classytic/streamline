@@ -14,8 +14,9 @@ Streamline is built for **banks, payment gateways, and critical systems** that n
 - ✅ Clean, readable code (not a tangled mess)
 
 > **How Crash Recovery Works:** Steps update a `lastHeartbeat` timestamp during execution.
-> If a server crashes mid-step, the SmartScheduler detects stale workflows (no heartbeat for 5 minutes)
-> and automatically resumes them. The step re-executes from the beginning - ensure handlers are idempotent.
+> If a server crashes mid-step, the SmartScheduler detects stale workflows (no heartbeat for `staleThreshold`,
+> 5 minutes by default) and automatically resumes them, at worst `staleThreshold + maxIdleInterval` after the crash
+> (README, "Crash detection timing"). The step re-executes from the beginning - ensure handlers are idempotent.
 
 ---
 
@@ -214,7 +215,7 @@ const batch = createWorkflow<{ items: string[] }>('batch', {
 ## Scheduler Architecture (Critical)
 
 ### Design Goals
-1. **Zero wasted polling** - Only poll when workflows exist
+1. **Zero wasted polling** - One scheduler per process (per repository and config) for every worker workflow; idle, one `findDueWork` read per tick, the tick doubling to `maxIdleInterval`
 2. **Race-free resumption** - Multiple servers don't duplicate work
 3. **Unlimited sleep** - Support 1 year+ delays (bypasses setTimeout limit)
 4. **Adaptive performance** - Faster polling under load
@@ -224,8 +225,9 @@ const batch = createWorkflow<{ items: string[] }>('batch', {
 ```
 ┌──────────────────────────────────────────────────────┐
 │              SmartScheduler                          │
-│  • Lazy start (polls only when workflows exist)     │
-│  • Auto-stop after 2-min idle                        │
+│  • One per process, reads scoped workflowId $in    │
+│  • Polls only while due work exists                 │
+│  • Idle: 1 read/tick, tick doubles to the ceiling   │
 │  • Adaptive intervals (10s → 5min based on load)    │
 └──────────────────┬───────────────────────────────────┘
                    │

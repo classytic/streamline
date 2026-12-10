@@ -5,6 +5,8 @@
 
 import { LIMITS } from '../config/constants.js';
 import type { WorkflowDefinition, WorkflowHandlers } from '../core/types.js';
+import { resolveMaxIdleInterval, type SmartSchedulerConfig } from '../execution/smart-scheduler.js';
+import { RecoveryTimingError, SchedulerConfigError } from './errors.js';
 
 // ============================================================================
 // ID Validation
@@ -94,6 +96,113 @@ export function validateWorkflowDefinition<TContext>(
 
     if (!handlers[step.id]) {
       throw new Error(`Handler for step "${step.id}" not found`);
+    }
+  }
+}
+
+/** `staleThreshold` must be at least this many heartbeats: one late beat never reclaims a live run. */
+export const MIN_HEARTBEATS_PER_THRESHOLD = 2;
+
+/**
+ * Refuse crash-detection timing that could reclaim a live run or never detect a dead one:
+ * every interval positive and finite, `staleThreshold >= 2 * heartbeatInterval`.
+ */
+export function validateRecoveryTiming(
+  workflowId: string,
+  timing: { heartbeatInterval: number; staleThreshold: number; staleCheckInterval: number },
+): void {
+  for (const key of ['heartbeatInterval', 'staleThreshold', 'staleCheckInterval'] as const) {
+    const value = timing[key];
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new RecoveryTimingError(
+        workflowId,
+        timing,
+        `scheduler.${key} must be a positive number of ms, got ${String(value)}.`,
+      );
+    }
+  }
+  if (timing.staleThreshold < MIN_HEARTBEATS_PER_THRESHOLD * timing.heartbeatInterval) {
+    throw new RecoveryTimingError(
+      workflowId,
+      timing,
+      `scheduler.staleThreshold (${timing.staleThreshold} ms) must be at least ` +
+        `${MIN_HEARTBEATS_PER_THRESHOLD} x heartbeatInterval (${timing.heartbeatInterval} ms), or a live run ` +
+        `is reclaimed between two beats. Raise staleThreshold or lower heartbeatInterval.`,
+    );
+  }
+}
+
+/** Interval keys that must be a positive, finite number of ms when set. */
+const SCHEDULER_INTERVAL_KEYS = [
+  'basePollInterval',
+  'minPollInterval',
+  'maxPollInterval',
+  'idleTimeout',
+  'maxIdleInterval',
+] as const;
+
+/** Count keys that must be a positive integer when set. */
+const SCHEDULER_COUNT_KEYS = [
+  'maxWorkflowsPerPoll',
+  'dispatchConcurrency',
+  'maxConsecutiveFailures',
+] as const;
+
+/**
+ * Refuse a scheduler config that cannot work as written. `explicit` is what the caller set;
+ * an ordering is checked only between two keys the caller set both of, so overriding one
+ * interval never trips over a default. `maxIdleInterval` must be at least the resolved
+ * `staleCheckInterval` (the idle tick starts there and only grows).
+ */
+export function validateSchedulerConfig(
+  workflowId: string,
+  explicit: Partial<SmartSchedulerConfig>,
+  resolved: SmartSchedulerConfig,
+): void {
+  const fail = (key: string, value: unknown, reason: string): never => {
+    throw new SchedulerConfigError(workflowId, key, value, `scheduler.${key}: ${reason}`);
+  };
+  for (const key of SCHEDULER_INTERVAL_KEYS) {
+    const value = explicit[key];
+    if (value !== undefined && (!Number.isFinite(value) || value <= 0)) {
+      fail(key, value, `must be a positive number of ms, got ${String(value)}.`);
+    }
+  }
+  for (const key of SCHEDULER_COUNT_KEYS) {
+    const value = explicit[key];
+    if (value !== undefined && (!Number.isInteger(value) || value < 1)) {
+      fail(key, value, `must be a positive integer, got ${String(value)}.`);
+    }
+  }
+  const cap = explicit.maxConcurrentExecutions;
+  if (cap !== undefined && cap !== Infinity && (!Number.isInteger(cap) || cap < 1)) {
+    fail('maxConcurrentExecutions', cap, `must be a positive integer or Infinity, got ${cap}.`);
+  }
+  const telemetry = explicit.telemetryInterval;
+  if (telemetry !== undefined && (!Number.isFinite(telemetry) || telemetry < 0)) {
+    fail('telemetryInterval', telemetry, `must be 0 (off) or a positive number of ms.`);
+  }
+
+  const ordered = (low: keyof SmartSchedulerConfig, high: keyof SmartSchedulerConfig) => {
+    const a = explicit[low];
+    const b = explicit[high];
+    if (typeof a === 'number' && typeof b === 'number' && a > b) {
+      fail(low, a, `${low} (${a} ms) is above ${high} (${b} ms).`);
+    }
+  };
+  ordered('minPollInterval', 'basePollInterval');
+  ordered('basePollInterval', 'maxPollInterval');
+  ordered('minPollInterval', 'maxPollInterval');
+
+  if (explicit.maxIdleInterval !== undefined) {
+    const ceiling = resolveMaxIdleInterval(resolved);
+    if (ceiling < resolved.staleCheckInterval) {
+      fail(
+        'maxIdleInterval',
+        ceiling,
+        `the idle ceiling (${ceiling} ms) is below staleCheckInterval (${resolved.staleCheckInterval} ms), ` +
+          `where the idle tick starts. Raise maxIdleInterval or lower staleCheckInterval.`,
+      );
     }
   }
 }

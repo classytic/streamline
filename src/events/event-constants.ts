@@ -46,6 +46,7 @@ export const STREAMLINE_EVENTS = {
   ENGINE_ERROR: 'streamline:engine.error',
   SCHEDULER_ERROR: 'streamline:scheduler.error',
   SCHEDULER_CIRCUIT_OPEN: 'streamline:scheduler.circuit-open',
+  SCHEDULER_READS: 'streamline:scheduler.reads',
 } as const;
 
 export type StreamlineEventName = (typeof STREAMLINE_EVENTS)[keyof typeof STREAMLINE_EVENTS];
@@ -82,4 +83,5 @@ export const LEGACY_TO_CANONICAL: Readonly<Record<WorkflowEventName, StreamlineE
   'engine:error': STREAMLINE_EVENTS.ENGINE_ERROR,
   'scheduler:error': STREAMLINE_EVENTS.SCHEDULER_ERROR,
   'scheduler:circuit-open': STREAMLINE_EVENTS.SCHEDULER_CIRCUIT_OPEN,
+  'scheduler:reads': STREAMLINE_EVENTS.SCHEDULER_READS,
 };

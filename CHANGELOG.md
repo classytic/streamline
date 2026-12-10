@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+## 2.13.0 — 2026-12-10
+
+### Changed
+
+- Peers `@classytic/mongokit` >=3.50.0, `@classytic/primitives` >=0.40.1, `@classytic/repo-core` >=0.41.0, `mongoose` >=9.13.4.
+
+### Added
+
+- **`role: 'producer'`** on `createWorkflow`: `start()` writes the run as a due draft and the process never executes it (no scheduler, no step, no recovery); a worker engine with the same id runs it. `execute`, `resume`, `signal`, `rewindTo`, `resumeOperator` and `pollScheduler` throw on a producer.
+- **`StartOptions.scheduledExecutionTime`** is public: the run is a draft a worker's scheduler starts when due.
+- **`scheduler.heartbeatInterval`** (default 30 s): the step and compensation heartbeat cadence, per workflow. `createWorkflow` throws `RecoveryTimingError` (`workflow.config.invalid_recovery_timing`, 400) when `staleThreshold < 2 x heartbeatInterval` or an interval is not positive. README "Crash detection timing" gives the worst-case formula.
+
+- **One scheduler per process** for every worker engine on the same repository and scheduler config. Its reads are `workflowId: { $in }` scoped and each run is dispatched only to its own workflow's engine (version-pinned when several engines share an id). A producer never attaches. With 11 idle workflows at a 2 s pickup, a worker's scheduler fell from 43 reads/s to one read a minute (5 208 to 5 reads in 2 min; `bench/idle-traffic.mjs`).
+- **`WorkflowRunRepository.findDueWork`**: one query over every kind of due work (timer, retry, expired wait, child and branch reconcile, deliverable signal, due or soon-due draft, concurrency draft, stale running, stale compensating). It replaces the seven idle existence probes and the next-deadline read, and it opens every poll.
+- **`scheduler.maxIdleInterval`** (default `max(staleCheckInterval, 60 s)`): the idle discovery tick starts at `staleCheckInterval`, doubles while nothing is found, stops at this ceiling, and resets when work appears.
+- **Waking:** an in-process producer's `start` wakes the worker's scheduler at once, and so does a remote `streamline:workflow.started` on a shared `eventTransport` (Redis, Kafka). Without a shared transport, work another process wrote is found within `maxIdleInterval` of becoming due.
+- **Drafts behind a full concurrency slot back off:** a failed promotion holds that workflow's concurrency drafts out of the scheduler's reads, re-checking after `staleCheckInterval`, doubling to `maxIdleInterval`. A slot released in this process (a run of the key ending or cancelled) re-checks at once; one released by another process is seen within `maxIdleInterval`. A draft blocked behind a long-held slot made the scheduler poll at the base interval for as long as the slot was held.
+- **Read telemetry:** `getSchedulerStats()` adds `reads` (`discovery`, `poll`, `recovery`), `queriesPerMinute`, `discoveryInterval` and `workflowIds`. The new `scheduler:reads` event (`streamline:scheduler.reads`) carries them every `scheduler.telemetryInterval` (default 60 s; `0` turns it off).
+- **`SchedulerConfigError`** (`workflow.config.invalid_scheduler`, 400) from `createWorkflow` and `configure` for a non-positive interval or count, `minPollInterval > basePollInterval` or `basePollInterval > maxPollInterval` (both keys set), and a `maxIdleInterval` below `staleCheckInterval`.
+
+### Changed
+
+- A `scheduler.staleThreshold` under 60 s with the default heartbeat now refuses at `createWorkflow`; lower `heartbeatInterval` with it.
+- **Breaking:** `staleCheckInterval` is now the first idle tick, not a fixed one. A config that sets it under 60 s, and sets no `maxIdleInterval`, now waits up to 60 s while idle for work another process wrote and for crash recovery. The worst case for crash recovery is `staleThreshold + maxIdleInterval`. To keep a fixed tick, set `maxIdleInterval` equal to `staleCheckInterval`.
+- **Breaking:** a waiting run with no deadline (no `resumeAt`, `expiresAt` or reconcile time) no longer keeps polling alive, and pending in-memory timers no longer block the idle stop (they still fire).
+- **Breaking:** `engine.getSchedulerStats()` and `isSchedulerHealthy()` describe the shared scheduler, so their counts cover every workflow attached to it. `pollScheduler()` and `drainScheduler()` still act on the engine's own workflow. `dispatchConcurrency` and `maxWorkflowsPerPoll` apply per attached workflow, so the totals are unchanged.
+- **Breaking:** a scheduler config with an inverted interval pair, or with an idle ceiling below `staleCheckInterval`, now throws `SchedulerConfigError` at `createWorkflow`.
+- Cancelling a run that holds a concurrency slot re-checks the queued drafts of its workflow at once.
+- `SmartScheduler` takes routes through `attach(route)`. The single-workflow constructor and its `set*Callback` setters still work.
+
 ## 2.12.0 — 2026-10-27
 
 ### Added

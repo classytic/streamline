@@ -75,6 +75,10 @@ export const ErrorCode = {
   MAX_RETRIES_EXCEEDED: 'MAX_RETRIES_EXCEEDED',
   EXECUTION_ABORTED: 'EXECUTION_ABORTED',
   CONCURRENCY_LIMIT_REACHED: 'CONCURRENCY_LIMIT_REACHED',
+
+  // Configuration errors
+  INVALID_RECOVERY_TIMING: 'INVALID_RECOVERY_TIMING',
+  INVALID_SCHEDULER_CONFIG: 'INVALID_SCHEDULER_CONFIG',
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -102,6 +106,8 @@ export const ErrorCodeHierarchical = {
   MAX_RETRIES_EXCEEDED: 'workflow.max_retries_exceeded',
   EXECUTION_ABORTED: 'workflow.execution_aborted',
   CONCURRENCY_LIMIT_REACHED: 'workflow.concurrency_limit_reached',
+  INVALID_RECOVERY_TIMING: 'workflow.config.invalid_recovery_timing',
+  INVALID_SCHEDULER_CONFIG: 'workflow.config.invalid_scheduler',
 } as const satisfies Record<ErrorCode, string>;
 
 export type ErrorCodeHierarchical =
@@ -140,6 +146,8 @@ export const ERROR_STATUS_MAP = {
   // 429 = Too Many Requests — semantically the rate-limit / quota family.
   // Caller can retry after backoff; the slot may free.
   CONCURRENCY_LIMIT_REACHED: 429,
+  INVALID_RECOVERY_TIMING: 400,
+  INVALID_SCHEDULER_CONFIG: 400,
 } as const satisfies Record<ErrorCode, number>;
 
 /**
@@ -293,6 +301,39 @@ export class ConcurrencyLimitReachedError extends WorkflowError {
       { workflowId, concurrencyKey, limit },
     );
     this.name = 'ConcurrencyLimitReachedError';
+  }
+}
+
+/**
+ * A workflow's crash-detection timing could reclaim a live run: `staleThreshold` under twice
+ * `heartbeatInterval`, or a non-positive interval. Thrown by `createWorkflow`.
+ */
+export class RecoveryTimingError extends WorkflowError {
+  constructor(
+    workflowId: string,
+    timing: { heartbeatInterval: number; staleThreshold: number; staleCheckInterval: number },
+    reason: string,
+  ) {
+    super(`Workflow "${workflowId}": ${reason}`, ErrorCode.INVALID_RECOVERY_TIMING, {
+      workflowId,
+      ...timing,
+    });
+    this.name = 'RecoveryTimingError';
+  }
+}
+
+/**
+ * A scheduler config that cannot work as written: a non-positive interval, an inverted
+ * interval pair, an idle ceiling under its floor. Thrown by `createWorkflow` and `configure`.
+ */
+export class SchedulerConfigError extends WorkflowError {
+  constructor(workflowId: string, key: string, value: unknown, reason: string) {
+    super(`Workflow "${workflowId}": ${reason}`, ErrorCode.INVALID_SCHEDULER_CONFIG, {
+      workflowId,
+      key,
+      value,
+    });
+    this.name = 'SchedulerConfigError';
   }
 }
 

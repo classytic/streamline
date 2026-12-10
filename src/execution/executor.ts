@@ -131,6 +131,8 @@ export class StepExecutor<TContext = Record<string, unknown>> {
      * saga is entered leaves a marker the scheduler sweeps.
      */
     private readonly compensates = false,
+    /** How often a running step writes its heartbeat (`scheduler.heartbeatInterval`). */
+    private readonly heartbeatIntervalMs: number = TIMING.HEARTBEAT_INTERVAL_MS,
   ) {}
 
   /**
@@ -781,7 +783,7 @@ export class StepExecutor<TContext = Record<string, unknown>> {
             // Delay scales with the interval (1s at the default 30s cadence)
             // so the retry never starves the failure counter when the
             // interval is tuned down.
-            const retryDelayMs = Math.min(1_000, Math.max(10, TIMING.HEARTBEAT_INTERVAL_MS / 2));
+            const retryDelayMs = Math.min(1_000, Math.max(10, this.heartbeatIntervalMs / 2));
             await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
             await writeHeartbeat();
           }
@@ -816,7 +818,7 @@ export class StepExecutor<TContext = Record<string, unknown>> {
         } finally {
           heartbeatInFlight = false;
         }
-      }, TIMING.HEARTBEAT_INTERVAL_MS);
+      }, this.heartbeatIntervalMs);
     }
 
     const cleanup = () => {

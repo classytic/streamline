@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { assertAndClaim } from '@classytic/primitives/state-machine';
 import semver from 'semver';
+import { TIMING } from '../config/constants.js';
 import type { StreamlineContainer } from '../core/container.js';
 import { globalEventBus } from '../core/events.js';
 import { isTerminalState, RUN_MACHINE } from '../core/status.js';
@@ -27,6 +28,7 @@ import {
 } from '../utils/errors.js';
 import { stripUndefined } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
+import { validateRecoveryTiming, validateSchedulerConfig } from '../utils/validation.js';
 import { WorkflowRegistry } from '../workflow/registry.js';
 import { handleChildWorkflowWait } from './child-workflow.js';
 import { StepExecutor } from './executor.js';
@@ -46,8 +48,15 @@ import {
   runCompensation as runCompensationImpl,
 } from './saga.js';
 import {
+  attachToSharedScheduler,
+  detachedSchedulerHandle,
+  notifySlotReleased,
+  type SchedulerHandle,
+  wakeSchedulers,
+} from './scheduler-pool.js';
+import {
   DEFAULT_SCHEDULER_CONFIG,
-  SmartScheduler,
+  type SchedulerStats,
   type SmartSchedulerConfig,
 } from './smart-scheduler.js';
 
@@ -59,9 +68,17 @@ import {
 // working without a path change.
 export { hookRegistry, workflowRegistry } from './registries.js';
 
+/** What a process does with a workflow: `worker` writes and executes runs, `producer` only writes them. */
+export type WorkflowRole = 'worker' | 'producer';
+
 export interface WorkflowEngineOptions {
   /** Auto-execute workflow after start (default: true) */
   autoExecute?: boolean | undefined;
+  /**
+   * `producer`: start() writes the run as a due draft for a worker's scheduler; no scheduler,
+   * no step, no recovery here, and every execute-only method throws. Default `worker`.
+   */
+  role?: WorkflowRole | undefined;
   /** Custom scheduler configuration */
   scheduler?: Partial<SmartSchedulerConfig> | undefined;
   /**
@@ -245,7 +262,8 @@ function readTenantPath(obj: unknown, path: string): unknown {
 
 export class WorkflowEngine<TContext = Record<string, unknown>> {
   private readonly executor: StepExecutor<TContext>;
-  private scheduler: SmartScheduler; // Mutable: reconfigured in updateSchedulerConfig()
+  /** This engine's view of the process's shared scheduler; replaced by `configure()`. */
+  private scheduler: SchedulerHandle;
   private readonly registry: WorkflowRegistry<TContext>;
   /**
    * Engine options. Public-readonly (not private) so the extracted
@@ -270,6 +288,11 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
   /** Exposed for hook registry and external access */
   readonly container: StreamlineContainer;
 
+  /** `producer` engines write runs and never execute them (see `WorkflowEngineOptions.role`). */
+  readonly role: WorkflowRole;
+  /** How often a running step or compensation walk heartbeats (`scheduler.heartbeatInterval`). */
+  readonly heartbeatIntervalMs: number;
+
   constructor(
     definition: WorkflowDefinition<TContext>,
     public readonly handlers: WorkflowHandlers<TContext>,
@@ -277,7 +300,22 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     options: WorkflowEngineOptions = {},
   ) {
     this.container = container;
+    this.role = options.role ?? 'worker';
     this.registry = new WorkflowRegistry(definition, handlers);
+
+    const schedulerConfig = {
+      ...DEFAULT_SCHEDULER_CONFIG,
+      ...options.scheduler,
+    };
+    const heartbeatInterval = schedulerConfig.heartbeatInterval ?? TIMING.HEARTBEAT_INTERVAL_MS;
+    validateRecoveryTiming(definition.id, {
+      heartbeatInterval,
+      staleThreshold: schedulerConfig.staleThreshold,
+      staleCheckInterval: schedulerConfig.staleCheckInterval,
+    });
+    validateSchedulerConfig(definition.id, options.scheduler ?? {}, schedulerConfig);
+    this.heartbeatIntervalMs = heartbeatInterval;
+
     this.executor = new StepExecutor(
       this.registry,
       container.repository,
@@ -291,39 +329,30 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
         | undefined,
       options.taskMiddleware,
       options.compensationHandlers !== undefined,
+      heartbeatInterval,
     );
 
-    const schedulerConfig = {
-      ...DEFAULT_SCHEDULER_CONFIG,
-      ...options.scheduler,
-    };
+    // Worker engines share one scheduler per repository and config in this process; a
+    // producer never polls.
+    this.scheduler =
+      this.role === 'worker'
+        ? this.attachScheduler(schedulerConfig)
+        : detachedSchedulerHandle(schedulerConfig);
 
-    this.scheduler = new SmartScheduler(
-      container.repository,
-      async (runId) => {
-        await this.resume(runId);
-      },
-      schedulerConfig,
-      container.eventBus,
-      // v2.4.0 distributed-correctness fix: scope every scheduler pickup query
-      // to THIS engine's workflowId so a per-engine scheduler in a
-      // multi-workflow deployment never claims/executes a foreign workflow's run.
-      definition.id,
-    );
+    // A producer is never a routing target and never polls.
+    if (this.role === 'worker') {
+      // Register in global workflow registry for child workflow lookup
+      workflowRegistry.register(definition.id, this as unknown as WorkflowEngine<unknown>);
 
-    // Register in global workflow registry for child workflow lookup
-    workflowRegistry.register(definition.id, this as unknown as WorkflowEngine<unknown>);
-
-    this.wireScheduler();
-
-    // Smart start: Only start polling if workflows exist
-    this.scheduler.startIfNeeded().catch((err) => {
-      this.container.eventBus.emit('engine:error', {
-        runId: undefined,
-        error: err,
-        context: 'scheduler-start',
+      // Smart start: Only start polling if workflows exist
+      this.scheduler.startIfNeeded().catch((err) => {
+        this.container.eventBus.emit('engine:error', {
+          runId: undefined,
+          error: err,
+          context: 'scheduler-start',
+        });
       });
-    });
+    }
 
     // Strict-concurrency slot release: when a run reaches terminal state,
     // read its `meta.concurrencyCounterId` and decrement the counter. The
@@ -414,37 +443,52 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     this.options = { autoExecute: true, ...options };
   }
 
-  /** Hand the scheduler every engine callback. One place, so a rebuilt scheduler can't miss one. */
-  private wireScheduler(): void {
-    // Crashed workflows (stale heartbeat).
-    this.scheduler.setStaleRecoveryCallback((runId, thresholdMs) =>
-      this.recoverStale(runId, thresholdMs),
+  /** Attach this worker engine's callbacks to the shared scheduler. One place, so a re-attach can't miss one. */
+  private attachScheduler(config: SmartSchedulerConfig): SchedulerHandle {
+    return attachToSharedScheduler(
+      this.container.repository,
+      config,
+      {
+        workflowId: this.definition.id,
+        version: this.definition.version,
+        eventBus: this.container.eventBus,
+        resume: (runId) => this.resume(runId),
+        // Exponential-backoff retries, scheduled drafts, concurrency promotion.
+        retry: (runId) => this.executeRetry(runId),
+        // Crashed workflows (stale heartbeat).
+        recoverStale: (runId, thresholdMs) => this.recoverStale(runId, thresholdMs),
+        // Stuck sagas: crashed rollbacks and failures that never entered the saga.
+        recoverCompensation: (runId, thresholdMs) => this.recoverCompensation(runId, thresholdMs),
+        // Human/webhook waits past `expiresAt` resume WITH a timeout sentinel. The
+        // waiting→running claim inside `resume` makes this race-safe against a concurrent
+        // `resumeHook`; a run that moved on throws InvalidStateError, a no-op.
+        expire: async (runId) => {
+          try {
+            await this.resume(runId, makeWaitTimeout());
+          } catch (err) {
+            if (err instanceof InvalidStateError) return;
+            throw err;
+          }
+        },
+        // Signals pushed but not delivered (crash between push and delivery).
+        deliverSignal: (runId) => this.deliverSignal(runId),
+      },
+      this.container.eventTransport,
     );
-    // Exponential-backoff retries, scheduled drafts, concurrency promotion.
-    this.scheduler.setRetryCallback((runId) => this.executeRetry(runId));
-    // Stuck sagas: crashed rollbacks and failures that never entered the saga.
-    this.scheduler.setCompensationRecoveryCallback((runId, thresholdMs) =>
-      this.recoverCompensation(runId, thresholdMs),
-    );
-    // Human/webhook waits past `expiresAt` resume WITH a timeout sentinel, so
-    // the next step branches on it. The waiting→running claim inside `resume`
-    // makes this race-safe against a concurrent `resumeHook`; a run that moved
-    // on throws InvalidStateError — a no-op, not a scheduler error.
-    this.scheduler.setExpiryCallback(async (runId) => {
-      try {
-        await this.resume(runId, makeWaitTimeout());
-      } catch (err) {
-        if (err instanceof InvalidStateError) return;
-        throw err;
-      }
-    });
-    // Signals pushed but not delivered (crash between push and delivery).
-    this.scheduler.setSignalCallback((runId) => this.deliverSignal(runId));
   }
 
   /** Get the workflow definition */
   get definition(): WorkflowDefinition<TContext> {
     return this.registry.definition;
+  }
+
+  /** Throw when a producer is asked to execute; a producer only writes runs. */
+  private assertWorker(method: string): void {
+    if (this.role === 'worker') return;
+    throw new Error(
+      `Workflow "${this.definition.id}" has role 'producer': it writes runs and never executes them. ` +
+        `Call ${method}() on a worker engine (the default role).`,
+    );
   }
 
   /**
@@ -510,8 +554,12 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     // future executionTime. SchedulingInfo's other fields are required by
     // the schema, so we synthesize sensible UTC defaults — the only field
     // the scheduler actually queries is executionTime.
-    if (options?.scheduledExecutionTime) {
-      const fireAt = options.scheduledExecutionTime;
+    // A producer's run is a draft due now, so a worker's scheduled-draft pickup claims it.
+    const scheduledAt =
+      options?.scheduledExecutionTime ??
+      (this.role === 'producer' && !options?.startAsDraft ? new Date() : undefined);
+    if (scheduledAt) {
+      const fireAt = scheduledAt;
       run.status = 'draft';
       run.scheduling = {
         executionTime: fireAt,
@@ -534,7 +582,9 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     await this.container.repository.create(run, tenantOpts);
 
     this.container.cache.set(run);
-    hookRegistry.register(run._id, this as unknown as WorkflowEngine<unknown>);
+    if (this.role === 'worker') {
+      hookRegistry.register(run._id, this as unknown as WorkflowEngine<unknown>);
+    }
 
     // Register cancelOn event listeners
     if (options?.cancelOn) {
@@ -580,9 +630,11 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     }
 
     // If queued as draft (concurrency limit), ensure scheduler is running to promote it
-    if (run.status === 'draft') {
+    if (run.status === 'draft' && this.role === 'worker') {
       this.scheduler.start();
     }
+    // A producer's run is picked up at once by a worker scheduler in this process.
+    if (this.role === 'producer') wakeSchedulers(this.definition.id);
 
     return run;
   }
@@ -658,6 +710,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
    * @returns The updated workflow run
    */
   async execute(runId: string): Promise<WorkflowRun<TContext>> {
+    this.assertWorker('execute');
     let run = await this.getOrThrow(runId);
 
     // workflowId routing guard (v2.4.0 distributed-correctness fix). The run
@@ -774,6 +827,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
       // Don't wait for the scheduler poll cycle (could be 60s+).
       if (run.concurrencyKey) {
         this.promoteConcurrencyDrafts(run.workflowId, run.concurrencyKey);
+        notifySlotReleased(run.workflowId);
       }
     }
 
@@ -887,6 +941,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     runId: string,
     staleThresholdMs: number,
   ): Promise<WorkflowRun<TContext> | null> {
+    this.assertWorker('recoverCompensation');
     return recoverCompensationImpl(this, runId, staleThresholdMs);
   }
 
@@ -1354,6 +1409,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
    * @throws {InvalidStateError} If workflow is not in waiting/running state
    */
   async resume(runId: string, payload?: unknown): Promise<WorkflowRun<TContext>> {
+    this.assertWorker('resume');
     let run = await this.getOrThrow(runId);
 
     // workflowId routing guard (v2.4.0). If this run belongs to a different
@@ -1452,6 +1508,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     data?: unknown,
     options: { signalId?: string } = {},
   ): Promise<{ status: 'delivered' | 'queued' | 'duplicate'; run: WorkflowRun<TContext> }> {
+    this.assertWorker('signal');
     // Stripped whole: `data: undefined` (or an undefined inside it) would persist as `null`.
     const entry: SignalEntry = stripUndefined({
       id: options.signalId ?? randomUUID(),
@@ -1491,6 +1548,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
    * there was nothing to deliver (or another driver won). Scheduler sweep entry.
    */
   async deliverSignal(runId: string): Promise<WorkflowRun<TContext> | null> {
+    this.assertWorker('deliverSignal');
     const run = await this.get(runId);
     if (!run) return null;
     const routed = await this.routeForeignRun(run, (engine) => engine.deliverSignal(runId));
@@ -1647,6 +1705,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     runId: string,
     staleThresholdMs: number,
   ): Promise<WorkflowRun<TContext> | null> {
+    this.assertWorker('recoverStale');
     // workflowId routing guard (v2.4.0). Cheap pre-read by id to decide
     // ownership BEFORE the CAS claim — workflowId is immutable, so the pre-read
     // is race-free for the routing decision even though the run's status may
@@ -1731,6 +1790,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
    * Uses atomic claim to prevent multiple servers from retrying the same workflow
    */
   async executeRetry(runId: string): Promise<WorkflowRun<TContext> | null> {
+    this.assertWorker('executeRetry');
     const now = new Date();
 
     // workflowId routing guard (v2.4.0 distributed-correctness fix).
@@ -1910,6 +1970,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
    * @returns The rewound workflow run
    */
   async rewindTo(runId: string, stepId: string): Promise<WorkflowRun<TContext>> {
+    this.assertWorker('rewindTo');
     const run = await this.getOrThrow(runId);
 
     // `rewindRun` computes the rewound in-memory shape (resetting steps from
@@ -2032,6 +2093,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
       runId,
       ...(options?.reason !== undefined ? { data: { reason: options.reason } } : {}),
     });
+    if (run.concurrencyKey && run.status !== 'draft') notifySlotReleased(run.workflowId);
 
     return cancelledRun;
   }
@@ -2115,6 +2177,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
     runId: string,
     options?: { data?: unknown },
   ): Promise<WorkflowRun<TContext>> {
+    this.assertWorker('resumeOperator');
     const before = await this.get(runId);
     // A waiting-step resume emits its own `workflow:resumed` (with stepId) via
     // the executor's resumeStep. Only synthesize the event here for a
@@ -2226,21 +2289,14 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
         ...options.scheduler,
       };
 
-      // Stop current scheduler and create new one with updated config
-      this.scheduler.stop();
-      this.scheduler = new SmartScheduler(
-        this.container.repository,
-        async (runId) => {
-          await this.resume(runId);
-        },
-        currentConfig,
-        this.container.eventBus,
-        // Keep the engine-scoping filter on reconfigure (see constructor).
-        this.definition.id,
-      );
+      validateSchedulerConfig(this.definition.id, options.scheduler, currentConfig);
 
-      // Same wiring as the constructor (this path used to drop the expiry callback).
-      this.wireScheduler();
+      // Detach from the current shared scheduler and attach to the one for the new config.
+      this.scheduler.stop();
+      this.scheduler =
+        this.role === 'worker'
+          ? this.attachScheduler(currentConfig)
+          : detachedSchedulerHandle(currentConfig);
 
       this.options.scheduler = currentConfig;
     }
@@ -2279,9 +2335,10 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
   }
 
   /**
-   * Get scheduler statistics for monitoring
+   * Statistics of the scheduler this engine shares with every worker engine on the same
+   * repository and scheduler config in this process: polls, reads by loop, queries/min.
    */
-  getSchedulerStats(): ReturnType<SmartScheduler['getStats']> {
+  getSchedulerStats(): SchedulerStats {
     return this.scheduler.getStats();
   }
 
@@ -2292,6 +2349,7 @@ export class WorkflowEngine<TContext = Record<string, unknown>> {
    * step" a test needs, or an operator's kick after a deploy.
    */
   async pollScheduler(options: { wait?: boolean } = {}): Promise<void> {
+    this.assertWorker('pollScheduler');
     await this.scheduler.pollOnce();
     if (options.wait !== false) await this.scheduler.drain();
   }

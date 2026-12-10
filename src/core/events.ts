@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import type { SchedulerReadsPayload } from '../execution/smart-scheduler.js';
 
 /**
  * Typed event payloads for type-safe event handling
@@ -105,6 +106,8 @@ export interface EventPayloadMap {
   'engine:error': EngineErrorPayload;
   'scheduler:error': EngineErrorPayload;
   'scheduler:circuit-open': { error: Error; context: string };
+  /** Periodic scheduler read telemetry (`scheduler.telemetryInterval`, default 60 s). */
+  'scheduler:reads': SchedulerReadsPayload;
 }
 
 export type WorkflowEventName = keyof EventPayloadMap;
@@ -145,6 +148,7 @@ const WORKFLOW_EVENT_NAME_REGISTRY: Readonly<Record<WorkflowEventName, true>> = 
   'engine:error': true,
   'scheduler:error': true,
   'scheduler:circuit-open': true,
+  'scheduler:reads': true,
 };
 
 /** Every workflow event name, derived from the exhaustive registry above. */

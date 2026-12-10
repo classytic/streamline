@@ -182,6 +182,7 @@ describe('STREAMLINE_EVENTS / LEGACY_TO_CANONICAL', () => {
       'engine:error',
       'scheduler:error',
       'scheduler:circuit-open',
+      'scheduler:reads',
     ] as const;
     for (const name of expected) {
       expect(LEGACY_TO_CANONICAL[name]).toBeDefined();

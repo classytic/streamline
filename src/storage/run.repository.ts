@@ -44,12 +44,66 @@ import {
 } from '../plugins/tenant-filter.plugin.js';
 import { stripUndefined } from '../utils/helpers.js';
 import { WorkflowRunModel } from './models.js';
-import { CommonQueries, staleHeartbeatOr } from './query-builder.js';
+import {
+  CommonQueries,
+  staleHeartbeatOr,
+  type WorkflowScope,
+  workflowIdMatch,
+} from './query-builder.js';
 import { type MongoUpdate, normalizeUpdate } from './update-builders.js';
 
 // ============================================================================
 // Types
 // ============================================================================
+
+/**
+ * Waiting runs whose CURRENT event wait has a matching pending signal. The `$expr` keeps a
+ * signal queued for a LATER `waitFor` out (it would otherwise match on every poll).
+ */
+function signalReadyFilter(): Record<string, unknown> {
+  return {
+    status: 'waiting',
+    paused: { $ne: true },
+    'signals.0': { $exists: true },
+    $expr: {
+      $let: {
+        vars: {
+          current: {
+            $arrayElemAt: [
+              {
+                $filter: {
+                  input: '$steps',
+                  as: 'st',
+                  cond: { $eq: ['$$st.stepId', '$currentStepId'] },
+                },
+              },
+              0,
+            ],
+          },
+        },
+        // `$ifNull`: Mongo may evaluate `$expr` before the `signals.0`
+        // pre-filter, and `$in` THROWS on a missing array — failing the poll.
+        in: { $in: ['$$current.waitingFor.eventName', { $ifNull: ['$signals.name', []] }] },
+      },
+    },
+  };
+}
+
+/** Drafts queued by a concurrency limit, waiting for a slot. */
+const CONCURRENCY_DRAFT_FILTER: Readonly<Record<string, unknown>> = {
+  status: 'draft',
+  concurrencyKey: { $exists: true, $ne: null },
+  scheduling: { $exists: false },
+  paused: { $ne: true },
+};
+
+/** What `findDueWork` found: `dueAt` is set only for a draft that is not due yet. */
+export interface DueWork {
+  _id: string;
+  workflowId: string;
+  status: WorkflowRun['status'];
+  dueAt: Date | null;
+}
 
 type LeanWorkflowRun<TContext = unknown> = WorkflowRun<TContext>;
 
@@ -65,7 +119,16 @@ interface AtomicUpdateOptions {
    * definitions co-registered in the same process. Omit for cross-workflow
    * sweeps/probes (legacy behaviour).
    */
-  workflowId?: string;
+  workflowId?: WorkflowScope;
+  /** Workflows whose concurrency drafts the read leaves out (their slot is known to be full). */
+  skipDraftsOf?: readonly string[];
+}
+
+/** The concurrency-draft clause, without the drafts of `skip`. */
+function concurrencyDrafts(skip?: readonly string[]): Record<string, unknown> {
+  return skip?.length
+    ? { ...CONCURRENCY_DRAFT_FILTER, $and: [{ workflowId: { $nin: [...skip] } }] }
+    : CONCURRENCY_DRAFT_FILTER;
 }
 
 /**
@@ -677,7 +740,7 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
       cursor?: string | null;
       tenantId?: string;
       bypassTenant?: boolean;
-      workflowId?: string;
+      workflowId?: WorkflowScope;
     } = {},
   ): Promise<PaginatedResult<LeanWorkflowRun>> {
     const { page = 1, limit = 100, cursor, tenantId, bypassTenant, workflowId } = options;
@@ -727,7 +790,7 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
         status: 'draft',
         paused: { $ne: true },
         'scheduling.executionTime': { $exists: true },
-        ...(options?.workflowId !== undefined ? { workflowId: options.workflowId } : {}),
+        ...workflowIdMatch(options?.workflowId),
       },
       {
         sort: { 'scheduling.executionTime': 1 },
@@ -739,6 +802,54 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
       } as Parameters<Repository<WorkflowRun>['findAll']>[1],
     )) as Array<{ scheduling?: { executionTime?: Date } }>;
     return next?.scheduling?.executionTime ?? null;
+  }
+
+  /**
+   * ONE read that says whether a scheduler has work: the union of every pickup it runs
+   * (timer, retry, expired wait, child and branch reconcile, deliverable signal, due draft,
+   * concurrency draft, stale running, stale compensating). A wait with no deadline never
+   * matches. Drafts due by `lookaheadUntil` match too; sorting on `scheduling.executionTime`
+   * puts runs without one, or with a past one, before a future draft, so a future draft is
+   * returned only when nothing is due now.
+   */
+  async findDueWork(
+    args: { now: Date; staleThresholdMs: number; lookaheadUntil?: Date },
+    options?: AtomicUpdateOptions,
+  ): Promise<DueWork | null> {
+    const { now, staleThresholdMs } = args;
+    const lookahead = args.lookaheadUntil && args.lookaheadUntil > now ? args.lookaheadUntil : now;
+    const [first] = (await this.findAll(
+      {
+        ...workflowIdMatch(options?.workflowId),
+        $or: [
+          CommonQueries.readyToResume(now),
+          CommonQueries.readyForRetry(now),
+          CommonQueries.expiredWaits(now),
+          CommonQueries.childWaiting(now),
+          CommonQueries.branchJoinWaiting(now),
+          signalReadyFilter(),
+          CommonQueries.scheduledReady(lookahead),
+          concurrencyDrafts(options?.skipDraftsOf),
+          CommonQueries.staleRunning(staleThresholdMs),
+          CommonQueries.staleCompensating(staleThresholdMs),
+          CommonQueries.failedAwaitingCompensation(staleThresholdMs),
+        ],
+      },
+      {
+        sort: { 'scheduling.executionTime': 1 },
+        limit: 1,
+        lean: true,
+        select: '_id workflowId status scheduling.executionTime',
+        ...(options?.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
+        ...(options?.bypassTenant ? { bypassTenant: true } : {}),
+      } as Parameters<Repository<WorkflowRun>['findAll']>[1],
+    )) as Array<
+      Pick<WorkflowRun, '_id' | 'workflowId' | 'status'> & { scheduling?: { executionTime?: Date } }
+    >;
+    if (!first) return null;
+    const at = first.scheduling?.executionTime;
+    const dueAt = first.status === 'draft' && at && at > now ? at : null;
+    return { _id: first._id, workflowId: first.workflowId, status: first.status, dueAt };
   }
 
   // ---------------------------------------------------------------------------
@@ -788,7 +899,7 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
         status: 'waiting',
         paused: { $ne: true },
         steps: { $elemMatch: stepMatch },
-        ...(options?.workflowId !== undefined ? { workflowId: options.workflowId } : {}),
+        ...workflowIdMatch(options?.workflowId),
       },
       {
         sort: { updatedAt: 1 },
@@ -805,7 +916,7 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
       {
         status: 'waiting',
         paused: { $ne: true },
-        ...(options?.workflowId !== undefined ? { workflowId: options.workflowId } : {}),
+        ...workflowIdMatch(options?.workflowId),
       },
       {
         ...(options?.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
@@ -827,13 +938,7 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
    */
   async hasConcurrencyDrafts(options?: AtomicUpdateOptions): Promise<boolean> {
     const found = await this.exists(
-      {
-        status: 'draft',
-        concurrencyKey: { $exists: true, $ne: null },
-        scheduling: { $exists: false },
-        paused: { $ne: true },
-        ...(options?.workflowId !== undefined ? { workflowId: options.workflowId } : {}),
-      },
+      { ...CONCURRENCY_DRAFT_FILTER, ...workflowIdMatch(options?.workflowId) },
       {
         ...(options?.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
         ...(options?.bypassTenant ? { bypassTenant: true } : {}),
@@ -1000,33 +1105,7 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
     options?: AtomicUpdateOptions,
   ): Promise<LeanWorkflowRun[]> {
     return this.queryLean(
-      {
-        status: 'waiting',
-        paused: { $ne: true },
-        'signals.0': { $exists: true },
-        $expr: {
-          $let: {
-            vars: {
-              current: {
-                $arrayElemAt: [
-                  {
-                    $filter: {
-                      input: '$steps',
-                      as: 'st',
-                      cond: { $eq: ['$$st.stepId', '$currentStepId'] },
-                    },
-                  },
-                  0,
-                ],
-              },
-            },
-            // `$ifNull`: Mongo may evaluate `$expr` before the `signals.0`
-            // pre-filter, and `$in` THROWS on a missing array — failing the poll.
-            in: { $in: ['$$current.waitingFor.eventName', { $ifNull: ['$signals.name', []] }] },
-          },
-        },
-        ...(options?.workflowId !== undefined ? { workflowId: options.workflowId } : {}),
-      },
+      { ...signalReadyFilter(), ...workflowIdMatch(options?.workflowId) },
       { updatedAt: 1 },
       limit,
       options,
@@ -1066,13 +1145,7 @@ export class WorkflowRunRepository extends Repository<WorkflowRun> {
   ): Promise<LeanWorkflowRun[]> {
     if (limit <= 0) return []; // see queryLean — 0 would mean "no limit"
     return (await this.findAll(
-      {
-        status: 'draft',
-        concurrencyKey: { $exists: true, $ne: null },
-        scheduling: { $exists: false },
-        paused: { $ne: true },
-        ...(options?.workflowId !== undefined ? { workflowId: options.workflowId } : {}),
-      },
+      { ...concurrencyDrafts(options?.skipDraftsOf), ...workflowIdMatch(options?.workflowId) },
       {
         sort: { priority: -1, createdAt: 1 },
         limit,

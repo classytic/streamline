@@ -41,7 +41,7 @@ import type {
   WorkflowDefinition,
   WorkflowRun,
 } from '../core/types.js';
-import { type ControlOptions, WorkflowEngine } from '../execution/engine.js';
+import { type ControlOptions, WorkflowEngine, type WorkflowRole } from '../execution/engine.js';
 import type { SmartSchedulerConfig } from '../execution/smart-scheduler.js';
 import { makeCounterId } from '../storage/concurrency-counter.model.js';
 import { ConcurrencyLimitReachedError, WorkflowNotFoundError } from '../utils/errors.js';
@@ -307,6 +307,12 @@ export interface WorkflowConfig<TContext, TInput = unknown, TOutputs = Record<st
     outputHistory?: { keep: number };
   };
   autoExecute?: boolean;
+  /**
+   * `'producer'`: this process only writes runs (a stateless API); a worker engine with the
+   * same id executes them. No scheduler starts, `execute`/`resume`/`signal`/`rewindTo` throw.
+   * Default `'worker'`.
+   */
+  role?: WorkflowRole;
   /** Optional custom container for dependency injection */
   container?: StreamlineContainer;
   /**
@@ -549,6 +555,8 @@ export interface StartOptions {
   idempotencyKey?: string;
   /** Execution priority (higher = picked up sooner by scheduler). @default 0 */
   priority?: number;
+  /** Do not run before this time: the run is written as a draft a worker's scheduler starts when due. */
+  scheduledExecutionTime?: Date;
   /**
    * Tenant identifier — required when the container's repository is
    * configured with `tenant.required: true`. Forwarded to:
@@ -813,6 +821,19 @@ export function createWorkflow<
     throw new Error('Workflow must have at least one step');
   }
 
+  const role = config.role ?? 'worker';
+  if (role !== 'worker' && role !== 'producer') {
+    throw new Error(
+      `Workflow "${id}": role must be 'worker' or 'producer', got ${JSON.stringify(role)}.`,
+    );
+  }
+  if (role === 'producer' && config.autoExecute === true) {
+    throw new Error(
+      `Workflow "${id}": role 'producer' never executes runs, so autoExecute: true contradicts it. ` +
+        `Drop autoExecute, or use role 'worker'.`,
+    );
+  }
+
   if (config.defaults) {
     validateRetryConfig(
       config.defaults.retries,
@@ -929,6 +950,7 @@ export function createWorkflow<
 
   const engine = new WorkflowEngine(definition, handlers, container, {
     ...(config.autoExecute !== undefined && { autoExecute: config.autoExecute }),
+    role,
     compensationHandlers:
       Object.keys(compensationHandlers).length > 0
         ? (compensationHandlers as unknown as Record<
@@ -999,6 +1021,10 @@ export function createWorkflow<
     const meta = options?.meta;
     const idempotencyKey = options?.idempotencyKey;
     const priority = options?.priority;
+    const requestedAt = options?.scheduledExecutionTime;
+    // A gate's fire time never moves a run EARLIER than the caller asked.
+    const notBefore = (gateAt: Date): Date =>
+      requestedAt && requestedAt.getTime() > gateAt.getTime() ? requestedAt : gateAt;
     const concurrencyKey = config.concurrency?.key ? config.concurrency.key(input) : undefined;
 
     // Tenant context — propagated through every persistence path so
@@ -1016,7 +1042,7 @@ export function createWorkflow<
     // refreshed to the latest values. Otherwise fall through and create a
     // new debounce draft below.
     if (config.concurrency?.debounce && concurrencyKey !== undefined) {
-      const nextFireAt = new Date(Date.now() + config.concurrency.debounce.windowMs);
+      const nextFireAt = notBefore(new Date(Date.now() + config.concurrency.debounce.windowMs));
       const ctxValue = definition.createContext(input);
       const bumped = await container.repository.bumpDebounceDraft(
         definition.id,
@@ -1070,7 +1096,7 @@ export function createWorkflow<
           idempotencyKey,
           priority,
           concurrencyKey,
-          scheduledExecutionTime: fireAt,
+          scheduledExecutionTime: notBefore(fireAt),
           cancelOn: config.cancelOn,
           ...tenantOpts,
         });
@@ -1153,6 +1179,7 @@ export function createWorkflow<
         priority,
         concurrencyKey,
         startAsDraft,
+        scheduledExecutionTime: requestedAt,
         cancelOn: config.cancelOn,
         ...tenantOpts,
       });

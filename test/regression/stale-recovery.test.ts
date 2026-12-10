@@ -186,9 +186,9 @@ describe('Stale Workflow Recovery', () => {
     // Break the query the background discovery runs, and count the calls so
     // the test proves the failing path was actually reached.
     const repository = env.container.repository;
-    const originalMethod = repository.getStaleRunningWorkflows;
+    const originalMethod = repository.findDueWork;
     let calls = 0;
-    repository.getStaleRunningWorkflows = async () => {
+    repository.findDueWork = async () => {
       calls++;
       throw new Error('Database error');
     };
@@ -199,7 +199,7 @@ describe('Stale Workflow Recovery', () => {
       // Discovery survives the error and keeps running on its interval.
       await env.eventually(() => expect(calls).toBeGreaterThanOrEqual(2), { timeout: 3000 });
     } finally {
-      repository.getStaleRunningWorkflows = originalMethod;
+      repository.findDueWork = originalMethod;
     }
 
     // Scheduler should still be alive (stop() should work without errors)

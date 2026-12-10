@@ -20,6 +20,8 @@ import type { WorkflowEngineOptions } from './engine.js';
 export interface SagaEngine<TContext> {
   readonly container: StreamlineContainer;
   readonly options: WorkflowEngineOptions;
+  /** `scheduler.heartbeatInterval`: the walk's heartbeat cadence. */
+  readonly heartbeatIntervalMs: number;
   get(runId: string): Promise<WorkflowRun<TContext> | null>;
   /** Let `cancel()` / `shutdown()` abort the walk's `ctx.signal` in-process. */
   trackAbort(runId: string, controller: AbortController): () => void;
@@ -183,7 +185,7 @@ export async function driveCompensation<TContext>(
       .catch(() => {
         // ignore — the stale threshold is far longer than the interval
       });
-  }, TIMING.HEARTBEAT_INTERVAL_MS);
+  }, engine.heartbeatIntervalMs);
   (heartbeatTimer as { unref?: () => void }).unref?.();
 
   try {
