@@ -476,7 +476,7 @@ export async function compensateOneStep<TContext>(
 const COMPENSATION_DEFAULTS = { retries: 3, retryDelay: 1000 } as const;
 
 /** A compensation handler tried to wait/goto — never retried. */
-class SuspendInCompensationError extends Error {
+export class SuspendInCompensationError extends Error {
   constructor(stepId: string) {
     super(
       `Compensation handler for step "${stepId}" attempted to suspend — ` +

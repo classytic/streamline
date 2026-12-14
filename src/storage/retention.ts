@@ -32,8 +32,7 @@
  * process exit.
  */
 
-import type { IndexSpecification } from 'mongodb';
-import type { Collection } from 'mongoose';
+import type { Collection, mongo } from 'mongoose';
 import type { WorkflowEventBus } from '../core/events.js';
 import { TERMINAL_RUN_STATUSES } from '../core/status.js';
 import { toError } from '../utils/errors.js';
@@ -313,7 +312,7 @@ interface EnsureIndexOptions {
  */
 async function ensureIndex(
   collection: Collection,
-  spec: IndexSpecification,
+  spec: mongo.IndexSpecification,
   options: EnsureIndexOptions,
 ): Promise<void> {
   try {

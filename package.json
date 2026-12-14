@@ -1,6 +1,6 @@
 {
   "name": "@classytic/streamline",
-  "version": "2.13.0",
+  "version": "2.13.1",
   "description": "MongoDB-native durable workflow orchestration engine. Like Temporal but simpler - supports sleep, wait, retry, parallel execution, human-in-the-loop, and crash recovery. Perfect for payment gateways, approval flows, and scheduled tasks.",
   "type": "module",
   "sideEffects": false,
@@ -42,20 +42,24 @@
     "test": "vitest run --project unit --project integration",
     "test:unit": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
-    "test:e2e": "npm run test:long",
+    "test:e2e": "pnpm run test:long",
     "test:long": "vitest run --project long",
-    "test:all": "npm run test && npm run test:long",
+    "test:all": "pnpm run test && pnpm run test:long",
     "test:watch": "vitest --project unit --project integration",
     "test:coverage": "vitest run --project unit --project integration --coverage",
     "lint": "biome check src/",
     "lint:fix": "biome check src/ --write",
     "format": "biome format src/ --write",
-    "bench": "npm run build && node bench/engine-bench.mjs",
+    "bench": "pnpm run build && node bench/engine-bench.mjs",
     "check": "biome ci src/ test/ --diagnostic-level=error",
     "push": "classytic-push",
-    "release:tag": "node -e \"require('child_process').execSync('npm run push -- v'+require('./package.json').version,{stdio:'inherit'})\"",
-    "release": "npm run push -- main && npm run release:tag && npm publish",
-    "prepublishOnly": "npm run check && npm run typecheck && npm run test:all && npm run build"
+    "release:tag": "node -e \"require('child_process').execSync('pnpm run push -- v'+require('./package.json').version,{stdio:'inherit'})\"",
+    "release": "pnpm run push -- main && pnpm run release:tag && pnpm publish",
+    "prepublishOnly": "pnpm run check && pnpm run typecheck && pnpm run test:all && pnpm run build && pnpm run typecheck:dist && pnpm run lint:package",
+    "changeset": "changeset",
+    "lint:package": "publint --strict --pack pnpm && pnpm pack --out node_modules/.cache/lint-package.tgz && attw node_modules/.cache/lint-package.tgz --profile esm-only",
+    "lint:dependencies": "knip && knip --production",
+    "typecheck:dist": "node tests/dist-check/run.mjs"
   },
   "engines": {
     "node": ">=22"
@@ -96,11 +100,11 @@
     "url": "https://github.com/classytic/streamline/issues"
   },
   "peerDependencies": {
-    "@classytic/mongokit": ">=3.50.0",
-    "@classytic/primitives": ">=0.40.1",
-    "@classytic/repo-core": ">=0.41.0",
-    "@opentelemetry/api": ">=1.10.0",
-    "mongoose": ">=9.13.4"
+    "@classytic/mongokit": "catalog:peer",
+    "@classytic/primitives": "catalog:peer",
+    "@classytic/repo-core": "catalog:peer",
+    "@opentelemetry/api": "catalog:peer",
+    "mongoose": "catalog:peer"
   },
   "peerDependenciesMeta": {
     "@opentelemetry/api": {
@@ -108,29 +112,34 @@
     }
   },
   "devDependencies": {
-    "@arethetypeswrong/core": "^0.18.5",
-    "@biomejs/biome": "^2.4.10",
-    "@classytic/dev-tools": ">=0.2.0",
-    "@classytic/mongokit": ">=3.50.0",
-    "@classytic/primitives": ">=0.40.1",
-    "@classytic/repo-core": ">=0.41.0",
-    "@opentelemetry/api": "^1.10.0",
+    "@arethetypeswrong/cli": "catalog:",
+    "@arethetypeswrong/core": "catalog:",
+    "@biomejs/biome": "catalog:",
+    "@changesets/cli": "catalog:",
+    "@classytic/dev-tools": "catalog:fleet",
+    "@classytic/mongokit": "catalog:fleet",
+    "@classytic/primitives": "catalog:fleet",
+    "@classytic/repo-core": "catalog:fleet",
+    "@opentelemetry/api": "catalog:",
     "@types/luxon": "^3.7.1",
-    "@types/node": "^25.0.0",
+    "@types/node": "catalog:",
     "@types/semver": "^7.7.1",
-    "@vitest/coverage-v8": "^4.0.0",
+    "@vitest/coverage-v8": "catalog:",
+    "knip": "catalog:",
     "luxon": "^3.7.2",
-    "mongodb-memory-server": ">=12.0.0",
-    "mongoose": ">=9.13.4",
-    "publint": "^0.3.23",
+    "mongodb-memory-server": "catalog:",
+    "mongoose": "catalog:",
+    "publint": "catalog:",
     "semver": "^7.7.3",
-    "tsdown": "^0.22.14",
-    "typescript": "^5.0.0",
-    "vitest": "^4.0.0"
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vitest": "catalog:"
   },
   "dependencies": {
-    "cron-parser": "^5.5.0",
-    "luxon": "^3.0.0",
-    "semver": "^7.0.0"
-  }
+    "cron-parser": ">=5.5.0",
+    "luxon": ">=3.0.0",
+    "semver": ">=7.0.0"
+  },
+  "packageManager": "pnpm@12.28.0"
 }

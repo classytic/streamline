@@ -9,7 +9,6 @@
  *   const engine = createContainer({ eventTransport: new RedisEventTransport(...) });
  */
 
-export type { DomainEvent, EventHandler, EventTransport } from '@classytic/primitives/events';
 export { bridgeBusToTransport } from './bridge.js';
 export {
   LEGACY_TO_CANONICAL,

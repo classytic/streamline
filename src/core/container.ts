@@ -424,6 +424,3 @@ export function isStreamlineContainer(obj: unknown): obj is StreamlineContainer 
     (obj as StreamlineContainer).cache instanceof WorkflowCache
   );
 }
-
-export type { RetentionOptions } from '../storage/retention.js';
-export { StaleRunSweeper } from '../storage/retention.js';

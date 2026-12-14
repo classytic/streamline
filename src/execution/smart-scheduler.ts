@@ -270,7 +270,7 @@ export interface SmartSchedulerConfig {
 }
 
 /** Default ceiling of the idle discovery tick when `maxIdleInterval` is not set. */
-export const DEFAULT_MAX_IDLE_INTERVAL_MS = 60_000;
+const DEFAULT_MAX_IDLE_INTERVAL_MS = 60_000;
 
 /** The idle discovery ceiling a config resolves to. */
 export function resolveMaxIdleInterval(config: SmartSchedulerConfig): number {

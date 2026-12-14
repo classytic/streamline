@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 2.13.1 — 2026-12-14
+
+- 2.13.1: ranges from the fleet catalog, always >=floor (peers @classytic/mongokit >=3.50.1, @classytic/primitives >=0.41.0; dependencies luxon >=3.0.0, semver >=7.0.0, cron-parser >=5.5.0). Built with tsdown 0.23 and TypeScript 7 (declarations keep their docblocks), tested on vitest 5; installs with pnpm; release notes come from changesets. Fix: a waiting step is marked waiting in memory only after the write commits, so a resume racing the write no longer drops its payload. Exports `SuspendInCompensationError` and `ScheduledWorkflowsResult`. Retention reads `IndexSpecification` through mongoose instead of an undeclared mongodb import. Consumers: meet the raised peer floors.
 
 ## 2.13.0 — 2026-12-10
 
@@ -59,7 +61,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `undefined` came back with `null` (AI SDK messages in a loop checkpoint then failed
   the SDK's own schema). These writes now drop `undefined` keys deeply from plain
   objects and arrays first; Dates, Buffers, ObjectIds and class instances are untouched.
-
 
 ### Changed
 
@@ -240,7 +241,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deployments that ran ≤2.8.1 still paid for them, the `steps` one a key per step on
   every run write. Matched by exact key pattern; host indexes are never touched.
 
-
 ## 2.9.0 - 2026-07-29
 
 ### Security — multi-tenant isolation on the workflow control API
@@ -418,7 +418,6 @@ existing call.
 `test/unit/approval.test.ts` (11), `test/unit/context-slot-guard.test.ts` (8),
 `test/integration/approval-primitive.test.ts` (5, real-engine round-trip of
 approve/reject/withdraw/timeout + ask/answer). Full suite 461 green.
-
 
 ## [2.7.0] - 2026-07-06 — Tenant-scope hardening + queryable progress, task guards, durable dedupe, operator pause/resume, run metrics
 
@@ -744,7 +743,6 @@ plugin's `OP_REGISTRY` derivation uses exports present since mongokit
 - Type-level DX tests (`test/type-inference.test-d.ts`, now including
   typed step outputs both-ways checking) are wired into the `unit`
   project via vitest `typecheck` — previously nothing verified that file.
-
 
 ## [2.6.0] - 2026-06-11 — Typed outputs, durable loops, recurring schedules, payload guards
 
@@ -1627,8 +1625,6 @@ If any consumer was relying on pre-v2.2 streamline behavior where the
 tenant filter plugin did NOT hook bulk ops, their call sites will now be
 tenant-scoped. This is the correct behavior; the previous bypass was a
 bug. Non-multi-tenant deployments are unaffected.
-
-
 
 This release aligns streamline with the monorepo's PACKAGE_RULES and
 testing-infrastructure standards, and adopts `@classytic/primitives` as the

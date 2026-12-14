@@ -26,6 +26,7 @@ export { computeNextOccurrence, validateRecurrence } from './recurrence.js';
 // Core scheduling service
 export {
   type GetScheduledWorkflowsOptions,
+  type ScheduledWorkflowsResult,
   type ScheduleWorkflowOptions,
   SchedulingService,
   type SchedulingServiceConfig,

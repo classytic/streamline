@@ -1168,11 +1168,6 @@ export class StepExecutor<TContext = Record<string, unknown>> {
     });
     if (runFields) Object.assign(updateOps.$set, runFields);
 
-    run.steps = updatedSteps;
-    run.updatedAt = new Date();
-    run.status = newStatus;
-    if (runFields) Object.assign(run, runFields);
-
     // Execute atomic update via repository. Rejected when the run was cancelled
     // or — for an executing attempt — when that attempt no longer owns the step.
     const result = await this.repository.updateOne(
@@ -1189,6 +1184,14 @@ export class StepExecutor<TContext = Record<string, unknown>> {
       }
       await this.throwIfRefused(run._id, stepId, priorStep.attemptId, 'update step');
     }
+
+    // Mirrored only after the write: `run` may be the cached object `get()` serves,
+    // and a reader that saw `waiting` before the DB did would lose its resume CAS.
+    // Pinned by test/integration/wait-resume-visibility.test.ts.
+    run.steps = updatedSteps;
+    run.updatedAt = new Date();
+    run.status = newStatus;
+    if (runFields) Object.assign(run, runFields);
 
     return run;
   }

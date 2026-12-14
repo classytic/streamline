@@ -122,6 +122,3 @@ export class WorkflowCache {
     return status === 'running' || status === 'waiting';
   }
 }
-
-/** Singleton for test utilities - each workflow creates its own cache via container */
-export const workflowCache = new WorkflowCache();

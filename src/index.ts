@@ -265,6 +265,7 @@ export { configureStreamlineLogger } from './utils/logger.js';
 
 export type {
   GetScheduledWorkflowsOptions,
+  ScheduledWorkflowsResult,
   ScheduleWorkflowOptions,
   SchedulingServiceConfig,
   TimezoneCalculationResult,
@@ -375,6 +376,8 @@ export {
 // Error Classes - For Error Handling
 // ============================================================================
 
+/** Recorded and emitted on `engine:error` when a compensation handler tries to wait or goto. */
+export { SuspendInCompensationError } from './execution/saga.js';
 export type { ErrorCode as ErrorCodeType } from './utils/errors.js';
 /**
  * Custom error classes with rich context for debugging.

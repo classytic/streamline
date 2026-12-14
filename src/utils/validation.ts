@@ -101,7 +101,7 @@ export function validateWorkflowDefinition<TContext>(
 }
 
 /** `staleThreshold` must be at least this many heartbeats: one late beat never reclaims a live run. */
-export const MIN_HEARTBEATS_PER_THRESHOLD = 2;
+const MIN_HEARTBEATS_PER_THRESHOLD = 2;
 
 /**
  * Refuse crash-detection timing that could reclaim a live run or never detect a dead one:

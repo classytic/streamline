@@ -15,14 +15,14 @@
  * is undefined at mock-resolution time.
  */
 
-import { vi } from 'vitest';
+import { type Mock, vi } from 'vitest';
 
 /**
  * Generic async callable mock that resolves with the given value.
  * Handy for stubbing provider calls in durable-workflow scenarios.
  */
-export function mockResolved<T>(value: T) {
-  return vi.fn().mockResolvedValue(value);
+export function mockResolved<T>(value: Awaited<T>): Mock<(...args: unknown[]) => Promise<T>> {
+  return vi.fn<(...args: unknown[]) => Promise<T>>().mockResolvedValue(value);
 }
 
 /**
@@ -33,9 +33,9 @@ export function mockFlaky<T>(
   failCount: number,
   successValue: T,
   error: Error = new Error('flaky'),
-) {
+): Mock<(...args: unknown[]) => Promise<T>> {
   let calls = 0;
-  return vi.fn().mockImplementation(async () => {
+  return vi.fn<(...args: unknown[]) => Promise<T>>().mockImplementation(async () => {
     calls += 1;
     if (calls <= failCount) throw error;
     return successValue;
